@@ -7,6 +7,7 @@ Der Hub ist Autoritaet ueber die Module und schreibt data/<welt>/save.json im Fo
 Inventar, Kreaturen usw. bleiben bei den Clients. Siehe docs/multiplayer-stufe2.md im Spielrepo.
 """
 import hashlib
+import creature_sim
 import math
 import hmac
 import json
@@ -29,6 +30,9 @@ MAX_CHAT = 200
 MAX_LINE = 64 * 1024
 RATE_PER_S = 20      # T123: Nachrichten je Client und Sekunde (Dauer) ...
 RATE_BURST = 50      # ... und kurze Spitze
+CREATURE_TICK_S = 0.1      # T133: Kreaturen mit 10 Hz
+SUN_TILT = 0.35            # wie TimeOfDay im Spiel (T133: Nacht fuer die Kreaturen)
+SUN_DAY_SHIFT = 0.0
 POS_TICK_S = 0.05          # gebuendelte Weitergabe (20 Hz), Clients senden ~10 Hz
 TIME_TICK_S = 1.0
 SAVE_DELAY_S = 2.0
@@ -132,6 +136,9 @@ class HubWorld:
         self.dirty = False
         self.lease_failures = 0   # T118: Fehlschlaege beim Halten der Sperre in Folge
         self.blocked = False      # ab 3 Fehlschlaegen: keine neuen Joins
+        self.creatures = None    # T133: CreatureSim, erst nach creature_init eines Clients (der Hub kennt das Gelaende nicht)
+        self.creature_acc = 0.0
+        self.creature_last = time.monotonic()
         self.pending = []        # T118: seit dem letzten Schreiben bestaetigte Modul-Operationen (fuer das erneute Anwenden nach einem Konflikt)
         self.save_failures = 0
         self.file_hash = None    # Hash von save.json beim letzten Lesen/Schreiben durch den Hub (T114)
@@ -434,6 +441,46 @@ class HubWorld:
                     tgt.send({"t": "module", "ok": False, "op": op["msg"].get("op"), "rid": op["msg"].get("rid"), "reason": "Konflikt mit einer fremden Aenderung: " + reason})
             self.broadcast(self.resync_msg())
 
+    # --- Kreaturen (T133) ---
+    NEAR_R = 150.0   # Kreaturenmeldungen gehen nur an Spieler in diesem Abstand
+
+    def send_near(self, x, z, msg):
+        for c in list(self.clients.values()):
+            if c.pos is not None and math.hypot(c.pos["x"] - x, c.pos["z"] - z) <= self.NEAR_R:
+                c.send(msg)
+
+    def is_night(self):
+        h = self.game_time()["hour"]
+        a = (h - 6.0) / 24.0 * math.tau
+        v = [math.cos(a), math.sin(a) + SUN_DAY_SHIFT, SUN_TILT]
+        elev = v[1] / math.sqrt(sum(q * q for q in v))
+        t = min(max((elev + 0.08) / (0.30 + 0.08), 0.0), 1.0)
+        daylight = t * t * (3 - 2 * t)
+        u = min(max((daylight - 0.05) / (0.55 - 0.05), 0.0), 1.0)
+        return (1.0 - u * u * (3 - 2 * u)) >= 0.5
+
+    def creatures_tick(self):
+        """Wird vom Ticker (unter w.lock) aufgerufen; 10 Hz. Ohne Spieler im Revier wird nichts simuliert und nichts gesendet."""
+        now = time.monotonic()
+        dt = min(now - self.creature_last, 0.5)
+        if self.creatures is None or dt < CREATURE_TICK_S:
+            return
+        self.creature_last = now
+        players = [{"id": c.id, "x": c.pos["x"], "z": c.pos["z"]} for c in self.clients.values() if c.pos is not None]
+        lights = [(c.pos["x"], c.pos["z"], c.pos.get("lr", 0.0)) for c in self.clients.values() if c.pos is not None and c.pos.get("lr", 0.0) > 0.0]
+        entries, events = self.creatures.tick(dt, players, self.is_night(), lights)
+        for kind, i, pid in events:
+            tgt = self.clients.get(pid)
+            if kind == "cdamage" and tgt is not None:
+                tgt.send({"t": "cdamage", "i": i})
+        if entries:
+            for c in list(self.clients.values()):
+                if c.pos is None:
+                    continue
+                mine = [e for e in entries if math.hypot(c.pos["x"] - e[1], c.pos["z"] - e[2]) <= self.NEAR_R]
+                if mine:
+                    c.send({"t": "creatures", "list": mine})
+
     def resync_msg(self):
         return {"t": "resync", "modules": self.pieces(), "next_uid": self.state["builder"]["next_uid"],
                 "time": self.game_time(), "players": self.roster(), "seed": self.state["seed"], "gen": self.state["gen"]}
@@ -614,7 +661,8 @@ class Handler(socketserver.StreamRequestHandler):
             c.send({"t": "welcome", "id": c.id, "name": name, "by": by, "color": c.color, "seed": w.state["seed"],
                     "gen": w.state["gen"], "time": w.game_time(), "hps": HOURS_PER_SECOND,
                     "modules": w.pieces(), "next_uid": w.state["builder"]["next_uid"],
-                    "players": others, "hub": HUB_VERSION})
+                    "players": others, "hub": HUB_VERSION,
+                    "creatures": w.creatures.snapshot() if w.creatures is not None else None})   # T133: None = Client schickt creature_init
             w.broadcast({"t": "players", "event": "join", "player": c.info(), "players": w.roster()}, skip=c)
             sys.stderr.write("%s %s: %s (id %d) beigetreten\n" % (time.strftime("%H:%M:%S"), w.name, name, c.id))
             sys.stderr.flush()
@@ -642,6 +690,8 @@ class Handler(socketserver.StreamRequestHandler):
                    "st": msg.get("st", "walk") if msg.get("st", "walk") in STATES else "walk"}
             if "ts" in msg:
                 pos["ts"] = num(msg["ts"], 0, 1e12)
+            lr = msg.get("lr", 0.0)   # T133: Lichtradius der Handfackel (m), 0 = keine
+            pos["lr"] = float(lr) if isinstance(lr, (int, float)) and not isinstance(lr, bool) and 0.0 <= lr <= 12.0 else 0.0
             c.pos = pos
             c.pos_sent = False
         elif t == "chat":
@@ -655,10 +705,43 @@ class Handler(socketserver.StreamRequestHandler):
                 w.broadcast({"t": "chat", "id": c.id, "name": c.name, "text": text, "time": int(time.time())})
         elif t == "module":
             self.module(c, msg)
+        elif t == "creature_init":
+            self.creature_init(c, msg)
+        elif t == "chit":
+            self.chit(c, msg)
         elif t == "ping":
             c.send({"t": "pong", "ts": msg.get("ts")})
         else:
             c.send({"t": "error", "reason": "Unbekannter Typ"})
+
+    # --- Kreaturen (T133) ---
+    def creature_init(self, c, msg):
+        w = c.world
+        with w.lock:
+            if w.creatures is not None:
+                return   # der erste Client gewinnt; spaetere Zeilen (Wettlauf beim ersten Beitritt) werden ignoriert
+            entries = creature_sim.CreatureSim.parse(msg.get("list"))   # ValueError -> error-Antwort ueber loop()
+            w.creatures = creature_sim.CreatureSim(entries, seed=int(w.state["seed"]) if w.state else 0)
+            w.creature_last = time.monotonic()
+            snap = {"t": "creatures", "full": True, "list": w.creatures.snapshot()}
+            w.broadcast(snap)
+            sys.stderr.write("%s %s: %d Kreaturen von %s uebernommen\n" % (time.strftime("%H:%M:%S"), w.name, len(w.creatures.list), c.name))
+            sys.stderr.flush()
+
+    def chit(self, c, msg):
+        w = c.world
+        with w.lock:
+            if w.creatures is None:
+                c.send({"t": "chit", "ok": False, "reason": "keine Kreaturen"})
+                return
+            px = c.pos["x"] if c.pos else None
+            pz = c.pos["z"] if c.pos else None
+            res = w.creatures.hit(msg.get("i"), msg.get("dmg"), px, pz)
+            if not res["ok"]:
+                c.send({"t": "chit", "ok": False, "i": msg.get("i"), "reason": res["reason"]})
+                return
+            out = {"t": "chit", "ok": True, "i": msg["i"], "hp": res["hp"], "killed": res["killed"], "by_id": c.id, "x": round(res["x"], 2), "z": round(res["z"], 2)}
+            w.send_near(res["x"], res["z"], out)
 
     def module(self, c, msg):
         w = c.world
@@ -717,6 +800,7 @@ def ticker(hub):
                             others = [p for p in moved if p["id"] != c.id]
                             if others:
                                 c.send({"t": "pos", "players": others})
+                    w.creatures_tick()
                     if time.monotonic() - last_time >= TIME_TICK_S and w.clients:
                         w.broadcast({"t": "time", **w.game_time()})
             if time.monotonic() - last_time >= TIME_TICK_S:
