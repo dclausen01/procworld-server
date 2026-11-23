@@ -311,6 +311,42 @@ class HubWorld:
                 pieces.remove(old)
                 pieces.append(new)
                 return {"ok": True, "uid": new["uid"], "events": [{"t": "module", "ok": True, "op": "replace", "rid": rid, "uid": old["uid"], "piece": new, "by": by, "by_id": by_id}]}
+            if op == "move":   # T141: Verschieben ist EINE Operation (gleiche uid, Erbauer und Zustand), nicht remove + place
+                p = self.piece(int(msg["uid"]))
+                if p is None:
+                    return {"ok": True, "events": []} if replay else refuse("Modul gibt es nicht (mehr)")
+                owner = p.get("by", "")
+                if owner and owner != by:
+                    return refuse("Fremdes Modul von %s - nur der Erbauer darf es verschieben" % display(owner))
+                mod = mods.get(p["id"])
+                if mod is None:
+                    return refuse("Unbekanntes Modul")
+                if mod["vehicle"]:
+                    return refuse("Fahrzeuge lassen sich nicht verschieben")
+                pos = pos_of(msg)
+                rot = int(msg.get("rot", p["rot"]))
+                if not 0 <= rot <= 3:
+                    raise ValueError("rot 0..3")
+                cell = cell_of(msg, mod, pos, rot)
+                if any(q.get("cell") == cell and q is not p for q in pieces):
+                    return refuse("Zelle ist schon belegt")
+                moved = dict(p, pos=pos, rot=rot, cell=cell)
+                rest = [q for q in pieces if q is not p]
+
+                def broken(lst):   # uids der Decken ohne Wand darunter
+                    out = set()
+                    for q in lst:
+                        qm = mods.get(q["id"])
+                        if qm and qm["needs"] == "wall_below" and not wall_below(mods, q, [o for o in lst if o is not q]):
+                            out.add(q["uid"])
+                    return out
+                if mod["needs"] == "wall_below" and not wall_below(mods, moved, rest):
+                    return refuse("Statik: %s braucht Waende darunter" % p["id"])
+                new_broken = broken(rest + [moved]) - broken(pieces)   # nur, was DURCH das Verschieben ins Schweben kommt
+                if new_broken:
+                    return refuse("Statik: Die Decke darueber verliert ihre Wand")
+                p["pos"], p["rot"], p["cell"] = pos, rot, cell   # Felder wie open, wax, honey, by bleiben
+                return {"ok": True, "events": [{"t": "module", "ok": True, "op": "move", "rid": rid, "uid": p["uid"], "piece": p, "by": by, "by_id": by_id}]}
             if op == "remove":
                 p = self.piece(int(msg["uid"]))
                 if p is None:
@@ -332,7 +368,7 @@ class HubWorld:
                     return refuse("Nichts zu aendern (open, wax oder honey)")
                 p.update(changed)
                 return {"ok": True, "events": [{"t": "module", "ok": True, "op": "set", "rid": rid, "uid": p["uid"], "set": changed, "by": by, "by_id": by_id}]}
-            raise ValueError("op muss place, replace, remove oder set sein")
+            raise ValueError("op muss place, replace, move, remove oder set sein")
         except (ValueError, KeyError, TypeError) as e:
             return refuse("Ungueltig: %s" % (e.args[0] if e.args else type(e).__name__))
 
@@ -348,7 +384,7 @@ class HubWorld:
         for op in ops:
             msg = dict(op["msg"])
             kind = msg.get("op")
-            if kind in ("remove", "set", "replace") and "uid" in msg:
+            if kind in ("remove", "set", "replace", "move") and "uid" in msg:
                 try:
                     u = int(msg["uid"])
                 except (TypeError, ValueError):
