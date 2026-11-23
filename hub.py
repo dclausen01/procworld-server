@@ -27,6 +27,8 @@ HUB_VERSION = "1.0.0"
 PROTOCOL = 1
 MAX_CHAT = 200
 MAX_LINE = 64 * 1024
+RATE_PER_S = 20      # T123: Nachrichten je Client und Sekunde (Dauer) ...
+RATE_BURST = 50      # ... und kurze Spitze
 POS_TICK_S = 0.05          # gebuendelte Weitergabe (20 Hz), Clients senden ~10 Hz
 TIME_TICK_S = 1.0
 SAVE_DELAY_S = 2.0
@@ -487,10 +489,21 @@ class Handler(socketserver.StreamRequestHandler):
             c.alive = False
 
     def loop(self, c):
+        tokens = float(RATE_BURST)
+        last = time.monotonic()
         while c.alive:
             line = self.rfile.readline(MAX_LINE + 1)
             if not line:
                 return
+            # T123: Token-Eimer je Client (RATE_PER_S Nachrichten/s, Spitze RATE_BURST). Ueberschreitung trennt den SENDER, nicht die Empfaenger.
+            now = time.monotonic()
+            tokens = min(float(RATE_BURST), tokens + (now - last) * RATE_PER_S)
+            last = now
+            if tokens < 1.0:
+                sys.stderr.write("%s %s: %s zu schnell (> %d Nachrichten/s), getrennt\n" % (time.strftime("%H:%M:%S"), c.world.name if c.world else "-", c.name or "?", RATE_PER_S))
+                self.reject(c, "Zu viele Nachrichten (Grenze %d/s, Spitze %d) - getrennt" % (RATE_PER_S, RATE_BURST))
+                return
+            tokens -= 1.0
             if len(line) > MAX_LINE:
                 c.send({"t": "error", "reason": "Zeile zu lang"})
                 return
