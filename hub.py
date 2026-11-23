@@ -18,6 +18,7 @@ import socketserver
 import sys
 import threading
 import time
+import traceback
 from pathlib import Path
 
 import server as stage1   # atomic_write, load_env, tailscale_ip, HISTORY_MAX (gleiche Ablage wie Stufe 1)
@@ -30,7 +31,7 @@ POS_TICK_S = 0.05          # gebuendelte Weitergabe (20 Hz), Clients senden ~10 
 TIME_TICK_S = 1.0
 SAVE_DELAY_S = 2.0
 LEASE_TTL_S = 60.0      # Hub-Sperre; wird alle LEASE_REFRESH_S erneuert, faellt nach einem Absturz von selbst weg
-LEASE_REFRESH_S = 15.0
+LEASE_REFRESH_S = float(__import__("os").environ.get("PW_LEASE_REFRESH", "15"))   # Tests setzen kuerzere Zeit
 HOURS_PER_SECOND = 24.0 / 7200.0   # wie TimeOfDay im Spiel (DAY_SECONDS = 7200)
 COLORS = ["#e6194b", "#3cb44b", "#4363d8", "#f58231", "#911eb4", "#46f0f0", "#f032e6", "#bcf60c"]
 STATES = ("walk", "swim", "sit", "climb", "boat")
@@ -117,6 +118,10 @@ class HubWorld:
         self.clock_ref = time.monotonic()
         self.save_timer = None
         self.dirty = False
+        self.lease_failures = 0   # T118: Fehlschlaege beim Halten der Sperre in Folge
+        self.blocked = False      # ab 3 Fehlschlaegen: keine neuen Joins
+        self.pending = []        # T118: seit dem letzten Schreiben bestaetigte Modul-Operationen (fuer das erneute Anwenden nach einem Konflikt)
+        self.save_failures = 0
         self.file_hash = None    # Hash von save.json beim letzten Lesen/Schreiben durch den Hub (T114)
         self.lease_token = secrets.token_hex(16)
         self.has_lease = False
@@ -176,6 +181,136 @@ class HubWorld:
                 self.base._write_lease()
             self.has_lease = False
 
+    # --- Operationen auf den Modulen (T117), einzige Stelle der Pruefungen; auch fuer das erneute Anwenden nach einem Konflikt (T118) ---
+    def apply_op(self, by, by_id, msg, replay=False):
+        """Prueft und fuehrt eine Modul-Operation aus. {ok, reason, events, uid}. Ohne ok ist nichts veraendert.
+        replay=True: Wiederholung nach einem Konflikt; fehlt das Ziel von remove/set, gilt das als erledigt."""
+        mods = self.mods
+        pieces = self.pieces()
+        op = msg.get("op")
+        rid = msg.get("rid")
+
+        def refuse(reason):
+            return {"ok": False, "reason": reason, "events": []}
+
+        def fields_of(m, mod):
+            out = {}
+            if "open" in m:
+                if not isinstance(m["open"], bool):
+                    raise ValueError("open muss true/false sein")
+                if not mod["leaf"]:
+                    raise ValueError("%s hat kein Tuerblatt (open)" % m.get("id", "Modul"))
+                out["open"] = m["open"]
+            for k in ("wax", "honey"):
+                if k in m:
+                    v = m[k]
+                    if isinstance(v, bool) or not isinstance(v, (int, float)) or v != v or not (0.0 <= v <= FIELD_MAX):
+                        raise ValueError("%s muss eine Zahl 0..%d sein" % (k, int(FIELD_MAX)))
+                    if not mod["produces"]:
+                        raise ValueError("Modul hat kein %s" % k)
+                    out[k] = float(v)
+            return out
+
+        def pos_of(m):
+            pos = m["pos"]
+            if not isinstance(pos, list) or len(pos) != 3:
+                raise ValueError("pos braucht 3 Zahlen")
+            return [num(v, -1e5, 1e5) for v in pos]
+
+        def cell_of(m):
+            cell = m.get("cell")
+            if not isinstance(cell, str) or not CELL_RE.match(cell):
+                raise ValueError("cell fehlt oder ist ungueltig (Zellschluessel vom Client)")
+            return cell
+
+        try:
+            if op == "place":
+                mid = str(msg["id"])
+                mod = mods.get(mid)
+                if mod is None or mod["vehicle"]:
+                    return refuse("Unbekanntes Modul")
+                pos = pos_of(msg)
+                rot = int(msg.get("rot", 0))
+                if not 0 <= rot <= 3:
+                    raise ValueError("rot 0..3")
+                cell = cell_of(msg)
+                extra = fields_of(msg, mod)
+                if any(p.get("cell") == cell for p in pieces):
+                    return refuse("Zelle ist schon belegt")
+                piece = {"uid": 0, "id": mid, "pos": pos, "rot": rot, "cell": cell, "by": by, **extra}
+                if mod["needs"] == "wall_below" and not wall_below(mods, piece, pieces):
+                    return refuse("Statik: %s braucht Waende darunter" % mid)
+                piece["uid"] = self.state["builder"]["next_uid"]
+                self.state["builder"]["next_uid"] = piece["uid"] + 1
+                pieces.append(piece)
+                return {"ok": True, "uid": piece["uid"], "events": [{"t": "module", "ok": True, "op": "place", "rid": rid, "piece": piece, "by": by, "by_id": by_id}]}
+            if op == "replace":
+                old = self.piece(int(msg["uid"]))
+                if old is None:
+                    return refuse("Das zu ersetzende Modul gibt es nicht (mehr)")
+                if old.get("by", "") and old["by"] != by:
+                    return refuse("Fremdes Modul von %s - nur der Erbauer darf es ersetzen" % display(old["by"]))
+                mid = str(msg["id"])
+                mod = mods.get(mid)
+                if mod is None or mod["vehicle"]:
+                    return refuse("Unbekanntes Modul")
+                if old["id"] not in mod["replaces"]:
+                    return refuse("%s ersetzt kein %s" % (mid, old["id"]))
+                cell = cell_of(msg)
+                extra = fields_of(msg, mod)
+                if any(p.get("cell") == cell and p is not old for p in pieces):
+                    return refuse("Zelle ist schon belegt")
+                new = {"uid": 0, "id": mid, "pos": old["pos"], "rot": old["rot"], "cell": cell, "by": by, **extra}
+                rest = [p for p in pieces if p is not old]
+                if mod["needs"] == "wall_below" and not wall_below(mods, new, rest):
+                    return refuse("Statik: %s braucht Waende darunter" % mid)
+                for p in rest + [new]:   # Statik danach: keine Decke darf ihre Wand verlieren
+                    pm = mods.get(p["id"])
+                    if pm and pm["needs"] == "wall_below" and not wall_below(mods, p, [q for q in rest + [new] if q is not p]):
+                        return refuse("Statik: eine Decke verliert ihre Wand")
+                new["uid"] = self.state["builder"]["next_uid"]
+                self.state["builder"]["next_uid"] = new["uid"] + 1
+                pieces.remove(old)
+                pieces.append(new)
+                return {"ok": True, "uid": new["uid"], "events": [{"t": "module", "ok": True, "op": "replace", "rid": rid, "uid": old["uid"], "piece": new, "by": by, "by_id": by_id}]}
+            if op == "remove":
+                p = self.piece(int(msg["uid"]))
+                if p is None:
+                    return {"ok": True, "events": []} if replay else refuse("Modul gibt es nicht (mehr)")
+                owner = p.get("by", "")
+                if owner and owner != by:
+                    return refuse("Fremdes Modul von %s - nur der Erbauer darf es abreissen" % display(owner))
+                pieces.remove(p)
+                return {"ok": True, "events": [{"t": "module", "ok": True, "op": "remove", "rid": rid, "uid": p["uid"], "by": by, "by_id": by_id, "community": not owner}]}
+            if op == "set":
+                p = self.piece(int(msg["uid"]))
+                if p is None:
+                    return {"ok": True, "events": []} if replay else refuse("Modul gibt es nicht (mehr)")
+                mod = mods.get(p["id"])
+                if mod is None:
+                    return refuse("Unbekanntes Modul")
+                changed = fields_of(msg, mod)
+                if not changed:
+                    return refuse("Nichts zu aendern (open, wax oder honey)")
+                p.update(changed)
+                return {"ok": True, "events": [{"t": "module", "ok": True, "op": "set", "rid": rid, "uid": p["uid"], "set": changed, "by": by, "by_id": by_id}]}
+            raise ValueError("op muss place, replace, remove oder set sein")
+        except (ValueError, KeyError, TypeError) as e:
+            return refuse("Ungueltig: %s" % (e.args[0] if e.args else type(e).__name__))
+
+    def replay_pending(self):
+        """Nach dem Neuladen von save.json: die seit dem letzten Schreiben bestaetigten Operationen mit denselben Pruefungen erneut anwenden.
+        Gibt die Liste der gescheiterten Operationen [(op, reason)] zurueck; die erfolgreichen bleiben vorgemerkt, bis geschrieben ist."""
+        ops, self.pending = self.pending, []
+        failed = []
+        for op in ops:
+            r = self.apply_op(op["by"], op["by_id"], op["msg"], replay=True)
+            if r["ok"]:
+                self.pending.append(dict(op, uid=r.get("uid", op.get("uid"))))
+            else:
+                failed.append((op, r["reason"]))
+        return failed
+
     # --- Spielzeit ---
     def game_time(self):
         total = self.day0 * 24.0 + self.hour0 + (time.monotonic() - self.clock_ref) * HOURS_PER_SECOND
@@ -203,35 +338,65 @@ class HubWorld:
             self.save_timer = None
             if not self.state or not self.dirty:
                 return
-            sp = self.base.save_path
-            with self.base.xlock():
-                if sp.is_file() and self.sha(sp.read_bytes()) != self.file_hash:
-                    # Jemand anderes hat save.json veraendert: NICHT ueberschreiben, laut melden, Stand neu laden.
-                    sys.stderr.write("%s FREMDER SCHREIBZUGRIFF %s: save.json weicht vom zuletzt gelesenen Stand ab - nicht ueberschrieben, Stand wird neu geladen\n"
-                                     % (time.strftime("%H:%M:%S"), self.name))
-                    sys.stderr.flush()
-                    self.dirty = False
-                    self.file_hash = None
-                    if self.load_from_disk():
-                        self.broadcast(self.resync_msg())
-                    return
-                gt = self.game_time()
-                self.state["hour"], self.state["day"] = gt["hour"], gt["day"]
-                data = json.dumps(self.state, ensure_ascii=False).encode()
-                if sp.is_file():
-                    hist = self.base.dir / "history"
-                    dst = hist / ("save-%s-%d.json" % (time.strftime("%Y%m%d-%H%M%S"), time.time_ns() % 1000000))
-                    shutil.copy2(sp, dst)
-                    stage1.prune_history(hist)
-                cur_rev = self.base.rev()
-                stage1.atomic_write(sp, data)
-                meta = self.base.read_meta()
-                meta.update({"zuletzt_von": "Hub", "zuletzt_zeit": int(time.time()), "bytes": len(data), "sha256": self.sha(data)})
-                self.base.bump_rev(meta, cur_rev)   # T116: auch Hub-Schreiben erhoeht die Revision
-                self.file_hash = self.sha(data)
-                self.dirty = False
-            sys.stderr.write("%s Stand %s gespeichert (%d Module)\n" % (time.strftime("%H:%M:%S"), self.name, len(self.pieces())))
-            sys.stderr.flush()
+            try:
+                self._save_locked()
+                self.save_failures = 0
+            except Exception:   # darf den Timer-Thread nicht still beenden: loggen, spaeter wiederholen
+                self.save_failures += 1
+                sys.stderr.write("%s FEHLER %s: Speichern fehlgeschlagen (%d. Versuch), Stand bleibt im Speicher, neuer Versuch in 5 s\n%s"
+                                 % (time.strftime("%H:%M:%S"), self.name, self.save_failures, traceback.format_exc()))
+                sys.stderr.flush()
+                self.save_timer = threading.Timer(5.0, self.save)
+                self.save_timer.daemon = True
+                self.save_timer.start()
+
+    def _save_locked(self):
+        sp = self.base.save_path
+        merged = False
+        failed = []
+        with self.base.xlock():
+            if sp.is_file() and self.sha(sp.read_bytes()) != self.file_hash:
+                # Jemand anderes hat save.json veraendert (T114). Nicht ueberschreiben, sondern neu laden und die eigenen,
+                # noch nicht geschriebenen Operationen darauf ERNEUT anwenden (T118): bestaetigte Module gehen nicht verloren.
+                sys.stderr.write("%s FREMDER SCHREIBZUGRIFF %s: save.json weicht vom zuletzt gelesenen Stand ab - lade neu und wende %d Operation(en) erneut an\n"
+                                 % (time.strftime("%H:%M:%S"), self.name, len(self.pending)))
+                sys.stderr.flush()
+                self.file_hash = None
+                keep = self.pending
+                if not self.load_from_disk():
+                    self.pending = keep
+                    raise RuntimeError("save.json ist unlesbar - Hub-Stand bleibt, Datei wird nicht ueberschrieben")
+                self.pending = keep
+                failed = self.replay_pending()
+                merged = True
+            gt = self.game_time()
+            self.state["hour"], self.state["day"] = gt["hour"], gt["day"]
+            data = json.dumps(self.state, ensure_ascii=False).encode()
+            if sp.is_file():
+                hist = self.base.dir / "history"
+                dst = hist / ("save-%s-%d.json" % (time.strftime("%Y%m%d-%H%M%S"), time.time_ns() % 1000000))
+                shutil.copy2(sp, dst)
+                stage1.prune_history(hist)
+            cur_rev = self.base.rev()
+            stage1.atomic_write(sp, data)
+            meta = self.base.read_meta()
+            meta.update({"zuletzt_von": "Hub", "zuletzt_zeit": int(time.time()), "bytes": len(data), "sha256": self.sha(data)})
+            self.base.bump_rev(meta, cur_rev)   # T116: auch Hub-Schreiben erhoeht die Revision
+            self.file_hash = self.sha(data)
+            self.dirty = False
+            self.pending = []
+        sys.stderr.write("%s Stand %s gespeichert (%d Module)\n" % (time.strftime("%H:%M:%S"), self.name, len(self.pieces())))
+        sys.stderr.flush()
+        if merged:
+            for op, reason in failed:   # Kollision mit der fremden Aenderung: an den Erbauer zurueck, Material zurueck (Client nimmt das Modul zurueck)
+                sys.stderr.write("%s %s: Operation von %s kollidiert mit der fremden Aenderung: %s\n" % (time.strftime("%H:%M:%S"), self.name, op["by"], reason))
+                tgt = self.clients.get(op["by_id"])
+                if tgt is not None and op["msg"].get("op") in ("place", "replace") and op.get("uid") is not None:
+                    tgt.send({"t": "module", "ok": False, "op": op["msg"]["op"], "rid": op["msg"].get("rid"), "uid": op["uid"], "retracted": True,
+                              "reason": "Konflikt mit einer fremden Aenderung: " + reason})
+                elif tgt is not None:
+                    tgt.send({"t": "module", "ok": False, "op": op["msg"].get("op"), "rid": op["msg"].get("rid"), "reason": "Konflikt mit einer fremden Aenderung: " + reason})
+            self.broadcast(self.resync_msg())
 
     def resync_msg(self):
         return {"t": "resync", "modules": self.pieces(), "next_uid": self.state["builder"]["next_uid"],
@@ -350,6 +515,8 @@ class Handler(socketserver.StreamRequestHandler):
             return self.reject(c, "Protokollversion passt nicht (Hub %d)" % PROTOCOL)
         if w is None:
             return self.reject(c, "Unbekannte Welt")
+        if w.blocked:
+            return self.reject(c, "Hub gestoert: die Sperre der Welt kann nicht geschrieben werden - bitte spaeter erneut versuchen")
         if not hmac.compare_digest(str(msg.get("passwort", "")).encode(), w.base.password.encode()):
             return self.reject(c, "Passwort falsch")
         if not name:
@@ -442,122 +609,14 @@ class Handler(socketserver.StreamRequestHandler):
 
     def module(self, c, msg):
         w = c.world
-        op = msg.get("op")
-        rid = msg.get("rid")
-
-        def refuse(reason):
-            c.send({"t": "module", "ok": False, "op": op, "rid": rid, "uid": msg.get("uid"), "reason": reason})
-
-        def fields_of(m, mod):
-            """Optionale Felder pruefen (Typ und Bereich); gibt dict oder wirft ValueError mit Grund."""
-            out = {}
-            if "open" in m:
-                if not isinstance(m["open"], bool):
-                    raise ValueError("open muss true/false sein")
-                if not mod["leaf"]:
-                    raise ValueError("%s hat kein Tuerblatt (open)" % m.get("id", "Modul"))
-                out["open"] = m["open"]
-            for k in ("wax", "honey"):
-                if k in m:
-                    v = m[k]
-                    if isinstance(v, bool) or not isinstance(v, (int, float)) or v != v or not (0.0 <= v <= FIELD_MAX):
-                        raise ValueError("%s muss eine Zahl 0..%d sein" % (k, int(FIELD_MAX)))
-                    if not mod["produces"]:
-                        raise ValueError("Modul hat kein %s" % k)
-                    out[k] = float(v)
-            return out
-
-        def pos_of(m):
-            pos = m["pos"]
-            if not isinstance(pos, list) or len(pos) != 3:
-                raise ValueError("pos braucht 3 Zahlen")
-            return [num(v, -1e5, 1e5) for v in pos]
-
-        def cell_of(m):
-            cell = m.get("cell")
-            if not isinstance(cell, str) or not CELL_RE.match(cell):
-                raise ValueError("cell fehlt oder ist ungueltig (Zellschluessel vom Client)")
-            return cell
-
         with w.lock:
-            pieces = w.pieces()
-            mods = w.mods
-            try:
-                if op == "place":
-                    mid = str(msg["id"])
-                    mod = mods.get(mid)
-                    if mod is None or mod["vehicle"]:
-                        return refuse("Unbekanntes Modul")
-                    pos = pos_of(msg)
-                    rot = int(msg.get("rot", 0))
-                    if not 0 <= rot <= 3:
-                        raise ValueError("rot 0..3")
-                    cell = cell_of(msg)
-                    extra = fields_of(msg, mod)
-                    if any(p.get("cell") == cell for p in pieces):
-                        return refuse("Zelle ist schon belegt")
-                    piece = {"uid": 0, "id": mid, "pos": pos, "rot": rot, "cell": cell, "by": c.by, **extra}
-                    if mod["needs"] == "wall_below" and not wall_below(mods, piece, pieces):
-                        return refuse("Statik: %s braucht Waende darunter" % mid)
-                    piece["uid"] = w.state["builder"]["next_uid"]
-                    w.state["builder"]["next_uid"] = piece["uid"] + 1
-                    pieces.append(piece)
-                    w.broadcast({"t": "module", "ok": True, "op": "place", "rid": rid, "piece": piece, "by": c.by, "by_id": c.id})
-                elif op == "replace":
-                    old = w.piece(int(msg["uid"]))
-                    if old is None:
-                        return refuse("Das zu ersetzende Modul gibt es nicht (mehr)")
-                    if old.get("by", "") and old["by"] != c.by:
-                        return refuse("Fremdes Modul von %s - nur der Erbauer darf es ersetzen" % display(old["by"]))
-                    mid = str(msg["id"])
-                    mod = mods.get(mid)
-                    if mod is None or mod["vehicle"]:
-                        return refuse("Unbekanntes Modul")
-                    if old["id"] not in mod["replaces"]:
-                        return refuse("%s ersetzt kein %s" % (mid, old["id"]))
-                    cell = cell_of(msg)
-                    extra = fields_of(msg, mod)
-                    if any(p.get("cell") == cell and p is not old for p in pieces):
-                        return refuse("Zelle ist schon belegt")
-                    new = {"uid": 0, "id": mid, "pos": old["pos"], "rot": old["rot"], "cell": cell, "by": c.by, **extra}
-                    rest = [p for p in pieces if p is not old]
-                    if mod["needs"] == "wall_below" and not wall_below(mods, new, rest):
-                        return refuse("Statik: %s braucht Waende darunter" % mid)
-                    for p in rest + [new]:   # Statik danach: keine Decke darf ihre Wand verlieren
-                        pm = mods.get(p["id"])
-                        if pm and pm["needs"] == "wall_below" and not wall_below(mods, p, [q for q in rest + [new] if q is not p]):
-                            return refuse("Statik: eine Decke verliert ihre Wand")
-                    new["uid"] = w.state["builder"]["next_uid"]
-                    w.state["builder"]["next_uid"] = new["uid"] + 1
-                    pieces.remove(old)
-                    pieces.append(new)
-                    w.broadcast({"t": "module", "ok": True, "op": "replace", "rid": rid, "uid": old["uid"], "piece": new, "by": c.by, "by_id": c.id})
-                elif op == "remove":
-                    p = w.piece(int(msg["uid"]))
-                    if p is None:
-                        return refuse("Modul gibt es nicht (mehr)")
-                    owner = p.get("by", "")
-                    if owner and owner != c.by:
-                        return refuse("Fremdes Modul von %s - nur der Erbauer darf es abreissen" % display(owner))
-                    pieces.remove(p)
-                    w.broadcast({"t": "module", "ok": True, "op": "remove", "rid": rid, "uid": p["uid"], "by": c.by, "by_id": c.id,
-                                 "community": not owner})
-                elif op == "set":
-                    p = w.piece(int(msg["uid"]))
-                    if p is None:
-                        return refuse("Modul gibt es nicht (mehr)")
-                    mod = mods.get(p["id"])
-                    if mod is None:
-                        return refuse("Unbekanntes Modul")
-                    changed = fields_of(msg, mod)
-                    if not changed:
-                        return refuse("Nichts zu aendern (open, wax oder honey)")
-                    p.update(changed)
-                    w.broadcast({"t": "module", "ok": True, "op": "set", "rid": rid, "uid": p["uid"], "set": changed, "by": c.by, "by_id": c.id})
-                else:
-                    raise ValueError("op muss place, replace, remove oder set sein")
-            except (ValueError, KeyError, TypeError) as e:
-                return refuse("Ungueltig: %s" % (e.args[0] if e.args else type(e).__name__))
+            res = w.apply_op(c.by, c.id, msg)
+            if not res["ok"]:
+                c.send({"t": "module", "ok": False, "op": msg.get("op"), "rid": msg.get("rid"), "uid": msg.get("uid"), "reason": res["reason"]})
+                return
+            for ev in res["events"]:
+                w.broadcast(ev)
+            w.pending.append({"by": c.by, "by_id": c.id, "msg": dict(msg), "uid": res.get("uid")})
             w.schedule_save()
 
 
@@ -571,29 +630,59 @@ class Hub(socketserver.ThreadingTCPServer):
         super().__init__(addr, Handler)
 
 
+def note_lease(w, ok):
+    """Zaehlt Fehlschlaege beim Halten der Stufe-1-Sperre. Ab 3 in Folge: laute Warnung und keine neuen Joins, bis es wieder klappt."""
+    if ok:
+        if w.lease_failures >= 3:
+            sys.stderr.write("%s %s: Sperre wird wieder gehalten - Joins wieder freigegeben\n" % (time.strftime("%H:%M:%S"), w.name))
+            sys.stderr.flush()
+        w.lease_failures = 0
+        w.blocked = False
+        return
+    w.lease_failures += 1
+    if w.lease_failures == 3:
+        w.blocked = True
+        sys.stderr.write("%s WARNUNG %s: Stufe-1-Sperre konnte 3x nacheinander nicht geschrieben werden - KEINE neuen Joins mehr, bis es wieder klappt\n"
+                         % (time.strftime("%H:%M:%S"), w.name))
+        sys.stderr.flush()
+
+
 def ticker(hub):
     last_time = 0.0
     last_lease = time.monotonic()
+    tick_errors = 0
     while True:
         time.sleep(POS_TICK_S)
-        for w in list(hub.worlds.values()):
-            with w.lock:
-                moved = [c.pos for c in w.clients.values() if c.pos is not None and not c.pos_sent]
-                if moved:
-                    for c in w.clients.values():
-                        c.pos_sent = True
-                    for c in list(w.clients.values()):
-                        others = [p for p in moved if p["id"] != c.id]
-                        if others:
-                            c.send({"t": "pos", "players": others})
-                if time.monotonic() - last_time >= TIME_TICK_S and w.clients:
-                    w.broadcast({"t": "time", **w.game_time()})
-        if time.monotonic() - last_time >= TIME_TICK_S:
-            last_time = time.monotonic()
-        if time.monotonic() - last_lease >= LEASE_REFRESH_S:
-            last_lease = time.monotonic()
+        try:
             for w in list(hub.worlds.values()):
-                w.ensure_lease()
+                with w.lock:
+                    moved = [c.pos for c in w.clients.values() if c.pos is not None and not c.pos_sent]
+                    if moved:
+                        for c in w.clients.values():
+                            c.pos_sent = True
+                        for c in list(w.clients.values()):
+                            others = [p for p in moved if p["id"] != c.id]
+                            if others:
+                                c.send({"t": "pos", "players": others})
+                    if time.monotonic() - last_time >= TIME_TICK_S and w.clients:
+                        w.broadcast({"t": "time", **w.game_time()})
+            if time.monotonic() - last_time >= TIME_TICK_S:
+                last_time = time.monotonic()
+            if time.monotonic() - last_lease >= LEASE_REFRESH_S:
+                last_lease = time.monotonic()
+                for w in list(hub.worlds.values()):
+                    try:
+                        w.ensure_lease()
+                        note_lease(w, True)
+                    except Exception:
+                        sys.stderr.write("%s FEHLER %s: ensure_lease fehlgeschlagen\n%s" % (time.strftime("%H:%M:%S"), w.name, traceback.format_exc()))
+                        sys.stderr.flush()
+                        note_lease(w, False)
+        except Exception:   # der Ticker darf nie still sterben (Positionen, Zeit, Sperre haengen daran)
+            tick_errors += 1
+            if tick_errors <= 3 or tick_errors % 100 == 0:
+                sys.stderr.write("%s FEHLER Ticker (%d. Fehler, laeuft weiter)\n%s" % (time.strftime("%H:%M:%S"), tick_errors, traceback.format_exc()))
+                sys.stderr.flush()
 
 
 def main():

@@ -124,9 +124,10 @@ try:
     c.of("module", op="place")
     rs = c.of("resync", timeout=6.0)
     time.sleep(0.5)
-    check("Hub ueberschreibt die fremde Aenderung NICHT", SAVE.read_bytes() == ext, "%d Bytes" % len(SAVE.read_bytes()))
+    merged = json.loads(SAVE.read_text())["builder"]["pieces"]
+    check("fremde Aenderung bleibt UND Annas Modul ist enthalten (T118: Operationen erneut angewandt)", any(m.get("by") == "Fremd" for m in merged) and any(m["pos"] == [9.0, 3.0, 9.0] for m in merged), "%d Module, von %s" % (len(merged), names(merged)))
     check("laut im Log: FREMDER SCHREIBZUGRIFF", "FREMDER SCHREIBZUGRIFF" in (D / "hub.log").read_text(), "")
-    check("Stand neu geladen und an Clients geschickt (resync mit fremdem Modul)", rs is not None and "Fremd" in names(rs["modules"]), str(names(rs["modules"])) if rs else "kein resync")
+    check("Stand neu geladen und an Clients geschickt (resync mit fremdem Modul und Annas Modul)", rs is not None and "Fremd" in names(rs["modules"]) and any(m["pos"] == [9.0, 3.0, 9.0] for m in rs["modules"]), str(names(rs["modules"])) if rs else "kein resync")
     c.close()
     time.sleep(1.0)
     stop("hub")
