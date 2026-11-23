@@ -318,11 +318,32 @@ class HubWorld:
         Gibt die Liste der gescheiterten Operationen [(op, reason)] zurueck; die erfolgreichen bleiben vorgemerkt, bis geschrieben ist."""
         ops, self.pending = self.pending, []
         failed = []
+        # T125: Beim erneuten Anwenden vergibt place/replace NEUE uids (der Stand auf der Platte hat einen anderen Zaehler). Folgeoperationen auf die alte uid
+        # muessen auf die neue zeigen, sonst treffen remove/set ins Leere oder auf ein fremdes Modul mit derselben Nummer.
+        idmap = {}      # alte uid -> neue uid
+        dead = set()    # alte uids von Modulen, die den Konflikt nicht ueberlebt haben (der Erbauer hat den Rueckzug bekommen)
         for op in ops:
-            r = self.apply_op(op["by"], op["by_id"], op["msg"], replay=True)
+            msg = dict(op["msg"])
+            kind = msg.get("op")
+            if kind in ("remove", "set", "replace") and "uid" in msg:
+                try:
+                    u = int(msg["uid"])
+                except (TypeError, ValueError):
+                    u = None
+                if u in dead:
+                    continue   # Ziel ist beim Konflikt verloren gegangen: nichts mehr zu tun (und nie ein fremdes Modul mit derselben Nummer treffen)
+                if u in idmap:
+                    msg["uid"] = idmap[u]
+            r = self.apply_op(op["by"], op["by_id"], msg, replay=True)
+            old_uid = op.get("uid")
             if r["ok"]:
-                self.pending.append(dict(op, uid=r.get("uid", op.get("uid"))))
+                new_uid = r.get("uid", old_uid)
+                if kind in ("place", "replace") and old_uid is not None and new_uid is not None and new_uid != old_uid:
+                    idmap[old_uid] = new_uid
+                self.pending.append(dict(op, msg=msg, uid=new_uid))   # abgebildete Nachricht merken: ein zweiter Konflikt arbeitet mit den neuen uids weiter
             else:
+                if kind in ("place", "replace") and old_uid is not None:
+                    dead.add(old_uid)
                 failed.append((op, r["reason"]))
         return failed
 
