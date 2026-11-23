@@ -71,6 +71,8 @@ class C:
         self.s.close()
 
     def send(self, **m):
+        if m.get("t") == "join" and "protocol" not in m:
+            m["protocol"] = 1   # T124: Pflichtfeld
         self.s.sendall((json.dumps(m) + "\n").encode())
 
     def of(self, t, timeout=3.0, **kw):

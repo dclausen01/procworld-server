@@ -537,7 +537,10 @@ class Handler(socketserver.StreamRequestHandler):
         worlds = self.hub.worlds
         name = str(msg.get("name", "")).strip()[:24]
         w = worlds.get(str(msg.get("welt", "")))
-        if int(msg.get("protocol", PROTOCOL)) != PROTOCOL:
+        proto = msg.get("protocol")   # T124: Pflichtfeld; fehlt es oder ist es null/kein Integer, sauberes reject statt Traceback
+        if proto is None:
+            return self.reject(c, "Protokoll fehlt (protocol: %d erwartet)" % PROTOCOL)
+        if isinstance(proto, bool) or not isinstance(proto, int) or proto != PROTOCOL:
             return self.reject(c, "Protokollversion passt nicht (Hub %d)" % PROTOCOL)
         if w is None:
             return self.reject(c, "Unbekannte Welt")
