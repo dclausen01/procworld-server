@@ -6,9 +6,11 @@ Nur Python-Standardbibliothek. Konfiguration wie server.py (.env / Umgebung):
 Der Hub ist Autoritaet ueber die Module und schreibt data/<welt>/save.json im Format von Stufe 1 fort.
 Inventar, Kreaturen usw. bleiben bei den Clients. Siehe docs/multiplayer-stufe2.md im Spielrepo.
 """
+import hashlib
 import hmac
 import json
 import queue
+import secrets
 import shutil
 import signal
 import socketserver
@@ -26,6 +28,8 @@ MAX_LINE = 64 * 1024
 POS_TICK_S = 0.05          # gebuendelte Weitergabe (20 Hz), Clients senden ~10 Hz
 TIME_TICK_S = 1.0
 SAVE_DELAY_S = 2.0
+LEASE_TTL_S = 60.0      # Hub-Sperre; wird alle LEASE_REFRESH_S erneuert, faellt nach einem Absturz von selbst weg
+LEASE_REFRESH_S = 15.0
 HOURS_PER_SECOND = 24.0 / 7200.0   # wie TimeOfDay im Spiel (DAY_SECONDS = 7200)
 CELL_EPS = 0.05                    # gleiche Zelle: gleiches Modul, Abstand < 5 cm, gleiche Drehung
 COLORS = ["#e6194b", "#3cb44b", "#4363d8", "#f58231", "#911eb4", "#46f0f0", "#f032e6", "#bcf60c"]
@@ -57,14 +61,64 @@ class HubWorld:
         self.clock_ref = time.monotonic()
         self.save_timer = None
         self.dirty = False
-        if base.save_path.is_file():
-            try:
-                self.state = json.loads(base.save_path.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                sys.stderr.write("Spielstand %s unlesbar - Welt bleibt leer\n" % self.name)
+        self.file_hash = None    # Hash von save.json beim letzten Lesen/Schreiben durch den Hub (T114)
+        self.lease_token = secrets.token_hex(16)
+        self.has_lease = False
+        self.load_from_disk(initial=True)
         self.clock_ref = time.monotonic()
         self.hour0 = float(self.state.get("hour", 9.0)) if self.state else 9.0
         self.day0 = int(self.state.get("day", 0)) if self.state else 0
+
+    # --- Datei und Sperre (T114: eine Wahrheit je Welt) ---
+    @staticmethod
+    def sha(data):
+        return hashlib.sha256(data).hexdigest()
+
+    def load_from_disk(self, initial=False):
+        """Liest save.json neu. True, wenn sich der Stand gegenueber dem zuletzt bekannten geaendert hat."""
+        sp = self.base.save_path
+        try:
+            data = sp.read_bytes()
+        except OSError:
+            return False
+        h = self.sha(data)
+        if h == self.file_hash:
+            return False
+        try:
+            state = json.loads(data)
+            state["builder"]["pieces"]
+            state["builder"]["next_uid"]
+        except (ValueError, KeyError, TypeError):
+            sys.stderr.write("%s WARNUNG %s: save.json unlesbar - Hub-Stand bleibt, Datei wird NICHT ueberschrieben\n" % (time.strftime("%H:%M:%S"), self.name))
+            sys.stderr.flush()
+            return False
+        self.state = state
+        self.file_hash = h
+        self.dirty = False
+        self.hour0 = float(state.get("hour", 9.0))
+        self.day0 = int(state.get("day", 0))
+        self.clock_ref = time.monotonic()
+        return True
+
+    def ensure_lease(self):
+        """Haelt die Stufe-1-Sperre ("Hub"), solange der Hub laeuft. Fremde, aktive Sperre bleibt unberuehrt."""
+        with self.base.xlock():
+            cur = self.base._read_lease()
+            if cur and cur["name"] != "Hub":
+                self.has_lease = False
+                return False
+            self.base.lease = {"name": "Hub", "token": self.lease_token, "expires": time.time() + LEASE_TTL_S}
+            self.base._write_lease()
+            self.has_lease = True
+            return True
+
+    def release_lease(self):
+        with self.base.xlock():
+            cur = self.base._read_lease()
+            if cur and cur["name"] == "Hub" and cur["token"] == self.lease_token:
+                self.base.lease = None
+                self.base._write_lease()
+            self.has_lease = False
 
     # --- Spielzeit ---
     def game_time(self):
@@ -93,20 +147,36 @@ class HubWorld:
             self.save_timer = None
             if not self.state or not self.dirty:
                 return
-            gt = self.game_time()
-            self.state["hour"], self.state["day"] = gt["hour"], gt["day"]
-            data = json.dumps(self.state, ensure_ascii=False).encode()
             sp = self.base.save_path
-            if sp.is_file():
-                hist = self.base.dir / "history"
-                dst = hist / ("save-%s-%d.json" % (time.strftime("%Y%m%d-%H%M%S"), time.time_ns() % 1000000))
-                shutil.copy2(sp, dst)
-                for old in sorted(hist.glob("save-*.json"))[:-stage1.HISTORY_MAX]:
-                    old.unlink()
-            stage1.atomic_write(sp, data)
-            self.dirty = False
+            with self.base.xlock():
+                if sp.is_file() and self.sha(sp.read_bytes()) != self.file_hash:
+                    # Jemand anderes hat save.json veraendert: NICHT ueberschreiben, laut melden, Stand neu laden.
+                    sys.stderr.write("%s FREMDER SCHREIBZUGRIFF %s: save.json weicht vom zuletzt gelesenen Stand ab - nicht ueberschrieben, Stand wird neu geladen\n"
+                                     % (time.strftime("%H:%M:%S"), self.name))
+                    sys.stderr.flush()
+                    self.dirty = False
+                    self.file_hash = None
+                    if self.load_from_disk():
+                        self.broadcast(self.resync_msg())
+                    return
+                gt = self.game_time()
+                self.state["hour"], self.state["day"] = gt["hour"], gt["day"]
+                data = json.dumps(self.state, ensure_ascii=False).encode()
+                if sp.is_file():
+                    hist = self.base.dir / "history"
+                    dst = hist / ("save-%s-%d.json" % (time.strftime("%Y%m%d-%H%M%S"), time.time_ns() % 1000000))
+                    shutil.copy2(sp, dst)
+                    for old in sorted(hist.glob("save-*.json"))[:-stage1.HISTORY_MAX]:
+                        old.unlink()
+                stage1.atomic_write(sp, data)
+                self.file_hash = self.sha(data)
+                self.dirty = False
             sys.stderr.write("%s Stand %s gespeichert (%d Module)\n" % (time.strftime("%H:%M:%S"), self.name, len(self.pieces())))
             sys.stderr.flush()
+
+    def resync_msg(self):
+        return {"t": "resync", "modules": self.pieces(), "next_uid": self.state["builder"]["next_uid"],
+                "time": self.game_time(), "players": self.roster(), "seed": self.state["seed"], "gen": self.state["gen"]}
 
     def broadcast(self, msg, skip=None):
         for c in list(self.clients.values()):
@@ -226,8 +296,12 @@ class Handler(socketserver.StreamRequestHandler):
             return self.reject(c, "Name fehlt")
         with w.lock:
             lease = w.base._read_lease()
-            if lease and not w.clients:
+            if lease and lease["name"] != "Hub" and not w.clients:
                 return self.reject(c, "Welt ist per Sperre (Stufe 1) besetzt von %s" % lease["name"])
+            if not w.clients:   # 0 -> 1 Spieler: fremde Aenderungen an save.json uebernehmen (T114)
+                if w.load_from_disk():
+                    sys.stderr.write("%s %s: save.json wurde extern veraendert - neu gelesen (%d Module)\n" % (time.strftime("%H:%M:%S"), w.name, len(w.pieces())))
+                    sys.stderr.flush()
             if any(o.name.lower() == name.lower() for o in w.clients.values()):
                 return self.reject(c, "Name ist schon in Benutzung")
             if w.state is None:
@@ -374,6 +448,7 @@ class Hub(socketserver.ThreadingTCPServer):
 
 def ticker(hub):
     last_time = 0.0
+    last_lease = time.monotonic()
     while True:
         time.sleep(POS_TICK_S)
         for w in list(hub.worlds.values()):
@@ -390,6 +465,10 @@ def ticker(hub):
                     w.broadcast({"t": "time", **w.game_time()})
         if time.monotonic() - last_time >= TIME_TICK_S:
             last_time = time.monotonic()
+        if time.monotonic() - last_lease >= LEASE_REFRESH_S:
+            last_lease = time.monotonic()
+            for w in list(hub.worlds.values()):
+                w.ensure_lease()
 
 
 def main():
@@ -405,6 +484,9 @@ def main():
         sys.exit("PW_BIND nicht gesetzt und kein Tailscale gefunden - starte nicht auf 0.0.0.0")
     port = int(env.get("PW_HUB_PORT", "8766"))
     hub = Hub((bind, port), worlds)
+    for w in worlds.values():
+        if not w.ensure_lease():
+            sys.stderr.write("WARNUNG %s: Stufe-1-Sperre ist belegt - Beitritt erst nach Ablauf moeglich\n" % w.name)
     threading.Thread(target=ticker, args=(hub,), daemon=True).start()
 
     def stop(*_):
@@ -418,6 +500,7 @@ def main():
         pass
     for w in worlds.values():
         w.save()
+        w.release_lease()
 
 
 if __name__ == "__main__":

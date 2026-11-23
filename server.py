@@ -8,6 +8,8 @@ oder Umgebungsvariablen:
   PW_DATA   Datenverzeichnis (./data)
   WORLD_<name>=<passwort>   eine Zeile je Welt
 """
+import contextlib
+import fcntl
 import hashlib
 import hmac
 import json
@@ -50,7 +52,19 @@ class World:
         self.lock = threading.Lock()
         self.lease = self._read_lease()
 
-    # --- Sperre (ueberlebt Neustart des Dienstes) ---
+    # --- Sperre: die Datei lease.json ist die einzige Wahrheit (Hub und HTTP-Dienst lesen und schreiben sie, T114) ---
+    @contextlib.contextmanager
+    def xlock(self):
+        """Prozessuebergreifende Sperre (flock) plus Thread-Sperre fuer alles, was lease.json oder save.json schreibt."""
+        with self.lock:
+            fd = open(self.dir / ".lock", "a+")
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                yield
+            finally:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+                fd.close()
+
     def _read_lease(self):
         p = self.dir / "lease.json"
         try:
@@ -69,9 +83,7 @@ class World:
             p.unlink()
 
     def active_lease(self):
-        if self.lease and self.lease["expires"] <= time.time():
-            self.lease = None
-            self._write_lease()
+        self.lease = self._read_lease()
         return self.lease
 
     # --- Spielstand ---
@@ -225,11 +237,14 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(400, {"error": "JSON mit name und minuten erwartet"})
         if not name or not (0 < minutes <= MAX_LEASE_MIN):
             return self.send_json(400, {"error": "name fehlt oder minuten ausserhalb 0..%d" % MAX_LEASE_MIN})
-        with w.lock:
+        with w.xlock():
             lease = w.active_lease()
             # Verlaengern darf nur, wer die Sperre schon hat (Token).
             if lease and not self.lease_ok(w):
                 rest = max(1, int(lease["expires"] - time.time()))
+                if lease["name"] == "Hub":   # T114: der Hub haelt die Welt, solange er laeuft
+                    return self.send_json(409, {"error": "Welt läuft im Hub – bitte über Mitspielen verbinden",
+                                                "gesperrt_von": "Hub", "hub": True, "sperre_rest_s": rest}, {"Retry-After": str(rest)})
                 return self.send_json(409, {"error": "Welt ist besetzt", "gesperrt_von": lease["name"],
                                             "sperre_rest_s": rest}, {"Retry-After": str(rest)})
             token = lease["token"] if lease else secrets.token_hex(16)
@@ -244,7 +259,7 @@ class Handler(BaseHTTPRequestHandler):
         w = self.pick_world()
         if not w:
             return
-        with w.lock:
+        with w.xlock():
             if not self.lease_ok(w):
                 return self.send_json(403, {"error": "Keine gueltige Sperre"})
         body = self.read_body()  # ausserhalb der Welt-Sperre lesen (langsame Clients)
@@ -254,7 +269,7 @@ class Handler(BaseHTTPRequestHandler):
             json.loads(body)
         except ValueError:
             return self.send_json(400, {"error": "Spielstand ist kein gueltiges JSON"})
-        with w.lock:
+        with w.xlock():
             if not self.lease_ok(w):  # Sperre koennte beim Hochladen abgelaufen sein
                 return self.send_json(403, {"error": "Keine gueltige Sperre"})
             if w.save_path.is_file():
@@ -277,7 +292,7 @@ class Handler(BaseHTTPRequestHandler):
         w = self.pick_world()
         if not w:
             return
-        with w.lock:
+        with w.xlock():
             if not self.lease_ok(w):
                 return self.send_json(403, {"error": "Keine gueltige Sperre"})
             self.log_message("Sperre %s frei (%s)", w.name, w.lease["name"])
