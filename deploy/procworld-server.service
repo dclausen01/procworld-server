@@ -1,0 +1,23 @@
+[Unit]
+Description=procworld Welt-Server (Multiplayer Stufe 1)
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/root/Projekte/procworld-server
+ExecStart=/usr/bin/python3 /root/Projekte/procworld-server/server.py
+# Log nach /var/log/procworld-server.log (Datei wird angehaengt)
+StandardOutput=append:/var/log/procworld-server.log
+StandardError=append:/var/log/procworld-server.log
+Restart=on-failure
+RestartSec=3
+# Gebunden wird an PW_BIND aus .env (Tailscale-IP), nie 0.0.0.0
+NoNewPrivileges=true
+ProtectSystem=full
+ProtectHome=read-only
+ReadWritePaths=/root/Projekte/procworld-server/data
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
