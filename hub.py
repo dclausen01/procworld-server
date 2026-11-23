@@ -314,9 +314,22 @@ class Handler(socketserver.StreamRequestHandler):
                 rot = int(msg.get("rot", 0))
                 if not 0 <= rot <= 3:
                     raise ValueError("rot 0..3")
+                rep = msg.get("replaces")
+                old = None
+                if rep is not None and int(rep) >= 0:      # z. B. Tuer ersetzt Wand: erst den Erbauer-Test, dann tauschen
+                    old = w.piece(int(rep))
+                    if old is None:
+                        return refuse("Das zu ersetzende Modul gibt es nicht (mehr)")
+                    if old.get("by", "") and old["by"] != c.name:
+                        return refuse("Fremdes Modul von %s - nur der Erbauer darf es ersetzen" % old["by"])
                 for p in pieces:
+                    if p is old:
+                        continue
                     if p["id"] == mid and p["rot"] == rot and all(abs(a - b) < CELL_EPS for a, b in zip(p["pos"], pos)):
                         return refuse("Zelle ist schon belegt")
+                if old is not None:
+                    pieces.remove(old)
+                    w.broadcast({"t": "module", "ok": True, "op": "remove", "rid": rid, "uid": old["uid"], "by": c.name, "by_id": c.id, "replaced": True})
                 uid = w.state["builder"]["next_uid"]
                 w.state["builder"]["next_uid"] = uid + 1
                 piece = {"uid": uid, "id": mid, "pos": pos, "rot": rot, "by": c.name}
