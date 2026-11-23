@@ -229,6 +229,7 @@ class Handler(BaseHTTPRequestHandler):
                     "hat_stand": w.save_path.is_file(),
                     "gesperrt": bool(lease),
                     "gesperrt_von": lease["name"] if lease else None,
+                    "hub": bool(lease and lease.get("owner") == "hub"),   # T119: der Hub haelt die Welt (Menue: ueber Mitspielen verbinden)
                     "sperre_rest_s": max(0, int(lease["expires"] - time.time())) if lease else 0,
                 })
             return self.send_json(200, m)
@@ -269,6 +270,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(400, {"error": "JSON mit name und minuten erwartet"})
         if not name or not (0 < minutes <= MAX_LEASE_MIN):
             return self.send_json(400, {"error": "name fehlt oder minuten ausserhalb 0..%d" % MAX_LEASE_MIN})
+        if name.lower() == "hub":   # T119: der Name gehoert dem Hub; seine Sperre erkennt man am Feld owner, nicht am Namen
+            return self.send_json(400, {"error": "Der Name 'Hub' ist reserviert"})
         with w.xlock():
             lease = w.active_lease()
             if r == "/lease/renew":
@@ -280,7 +283,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(200, {"token": lease["token"], "name": lease["name"], "sperre_rest_s": int(minutes * 60)})
             if lease:
                 rest = max(1, int(lease["expires"] - time.time()))
-                if lease["name"] == "Hub":   # T114: der Hub haelt die Welt, solange er laeuft
+                if lease.get("owner") == "hub":   # T114/T119: der Hub haelt die Welt, solange er laeuft
                     return self.send_json(409, {"error": "Welt läuft im Hub – bitte über Mitspielen verbinden",
                                                 "gesperrt_von": "Hub", "hub": True, "sperre_rest_s": rest}, {"Retry-After": str(rest)})
                 return self.send_json(409, {"error": "Welt ist besetzt", "gesperrt_von": lease["name"],

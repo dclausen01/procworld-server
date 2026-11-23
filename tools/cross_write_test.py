@@ -16,7 +16,7 @@ import urllib.request
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from hub_test import C   # Testclient
+from hub_test import C, wait_listening   # Testclient
 
 HERE = Path(__file__).resolve().parent.parent
 D = Path(tempfile.mkdtemp())
@@ -37,7 +37,8 @@ def check(name, ok, info=""):
 def start(which):
     log = open(D / (which + ".log"), "a")
     procs[which] = subprocess.Popen([sys.executable, str(HERE / (which + ".py"))], env=ENV, stderr=log, stdout=log)
-    time.sleep(1.0)
+    wait_listening(HTTP_PORT if which == "server" else HUB_PORT)
+    time.sleep(0.3)
 
 
 def stop(which):

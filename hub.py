@@ -162,13 +162,14 @@ class HubWorld:
         return True
 
     def ensure_lease(self):
-        """Haelt die Stufe-1-Sperre ("Hub"), solange der Hub laeuft. Fremde, aktive Sperre bleibt unberuehrt."""
+        """Haelt die Stufe-1-Sperre. Die EIGENE Sperre erkennt der Hub am Token (T119), nicht am Namen: ein zweiter Hub auf denselben Daten
+        oder ein Stufe-1-Spieler mit dem Namen "Hub" nimmt sie nicht weg und bekommt sie nicht. Fremde, aktive Sperre bleibt unberuehrt."""
         with self.base.xlock():
             cur = self.base._read_lease()
-            if cur and cur["name"] != "Hub":
+            if cur and cur.get("token") != self.lease_token:
                 self.has_lease = False
                 return False
-            self.base.lease = {"name": "Hub", "token": self.lease_token, "expires": time.time() + LEASE_TTL_S}
+            self.base.lease = {"name": "Hub", "owner": "hub", "token": self.lease_token, "expires": time.time() + LEASE_TTL_S}
             self.base._write_lease()
             self.has_lease = True
             return True
@@ -176,7 +177,7 @@ class HubWorld:
     def release_lease(self):
         with self.base.xlock():
             cur = self.base._read_lease()
-            if cur and cur["name"] == "Hub" and cur["token"] == self.lease_token:
+            if cur and cur.get("token") == self.lease_token:
                 self.base.lease = None
                 self.base._write_lease()
             self.has_lease = False
@@ -523,7 +524,10 @@ class Handler(socketserver.StreamRequestHandler):
             return self.reject(c, "Name fehlt")
         with w.lock:
             lease = w.base._read_lease()
-            if lease and lease["name"] != "Hub" and not w.clients:
+            if lease and lease.get("token") != w.lease_token and not w.clients:
+                rest = max(1, int(lease["expires"] - time.time()))
+                if lease.get("owner") == "hub":
+                    return self.reject(c, "Welt ist belegt: sie laeuft schon in einem anderen Hub (Sperre noch %d s)" % rest)
                 return self.reject(c, "Welt ist per Sperre (Stufe 1) besetzt von %s" % lease["name"])
             if not w.clients:   # 0 -> 1 Spieler: fremde Aenderungen an save.json uebernehmen (T114)
                 if w.load_from_disk():

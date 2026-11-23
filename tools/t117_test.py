@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from hub_test import C
+from hub_test import C, wait_listening
 
 HERE = Path(__file__).resolve().parent.parent
 PORT = 18786
@@ -32,7 +32,7 @@ def start_hub(data, modules=None):
         env["PW_MODULES"] = str(modules)
     p = subprocess.Popen([sys.executable, str(HERE / "hub.py")], env=env, stderr=open(Path(data) / "hub.log", "a"))
     procs.append(p)
-    time.sleep(1.0)
+    wait_listening(PORT)
     return p
 
 

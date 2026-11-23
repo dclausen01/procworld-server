@@ -11,6 +11,18 @@ import time
 from pathlib import Path
 
 
+def wait_listening(port, timeout=8.0):
+    """Wartet, bis ein Dienst auf 127.0.0.1:port annimmt (statt fest zu schlafen: unter Last startet der Hub langsamer)."""
+    end = time.time() + timeout
+    while time.time() < end:
+        try:
+            socket.create_connection(("127.0.0.1", port), timeout=0.3).close()
+            return True
+        except OSError:
+            time.sleep(0.1)
+    return False
+
+
 class C:
     """Testclient: ein Leser-Thread sammelt alle Nachrichten mit Ankunftszeit."""
 
