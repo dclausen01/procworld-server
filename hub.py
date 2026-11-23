@@ -51,6 +51,16 @@ PID_RE = __import__("re").compile(r"^[A-Za-z0-9]{4,16}$")
 FIELD_MAX = 1000.0       # wax / honey
 
 
+def roundi(v):
+    """Wie GDScript roundi(): halbe Werte weg von Null (nicht Pythons Bankier-Rundung), damit Hub und Client dieselben Schluessel bilden."""
+    return int(math.copysign(math.floor(abs(v) + 0.5), v))
+
+
+def cell_key(place, pos, rot):
+    """Zellschluessel, identisch zu Builder.cell_key im Spiel: Art + Zelle (x, z in 0,5 m, y in 0,25 m) + Drehung mod 2 (nur Waende)."""
+    return "%s:%d:%d:%d:%d" % (place, roundi(pos[0] * 2.0), roundi(pos[1] * 4.0), roundi(pos[2] * 2.0), (rot % 2) if place == "wall" else 0)
+
+
 def display(by):
     """Anzeigename aus der Erbauer-Kennung name#kurzid."""
     return by.split("#", 1)[0] if by else "Gemeinschaftsbau"
@@ -218,10 +228,12 @@ class HubWorld:
                 raise ValueError("pos braucht 3 Zahlen")
             return [num(v, -1e5, 1e5) for v in pos]
 
-        def cell_of(m):
-            cell = m.get("cell")
+        def cell_of(m, mod, pos, rot):
+            if "cell" not in m:   # T120: aeltere Clients schicken keinen Schluessel - der Hub rechnet ihn selbst (nur FEHLEND wird ersetzt)
+                return cell_key(mod["place"], pos, rot)
+            cell = m["cell"]
             if not isinstance(cell, str) or not CELL_RE.match(cell):
-                raise ValueError("cell fehlt oder ist ungueltig (Zellschluessel vom Client)")
+                raise ValueError("cell ist ungueltig (Zellschluessel: Kleinbuchstaben, Ziffern, _ . : | -, hoechstens 64 Zeichen)")
             return cell
 
         try:
@@ -234,7 +246,7 @@ class HubWorld:
                 rot = int(msg.get("rot", 0))
                 if not 0 <= rot <= 3:
                     raise ValueError("rot 0..3")
-                cell = cell_of(msg)
+                cell = cell_of(msg, mod, pos, rot)
                 extra = fields_of(msg, mod)
                 if any(p.get("cell") == cell for p in pieces):
                     return refuse("Zelle ist schon belegt")
@@ -257,7 +269,7 @@ class HubWorld:
                     return refuse("Unbekanntes Modul")
                 if old["id"] not in mod["replaces"]:
                     return refuse("%s ersetzt kein %s" % (mid, old["id"]))
-                cell = cell_of(msg)
+                cell = cell_of(msg, mod, old["pos"], old["rot"])
                 extra = fields_of(msg, mod)
                 if any(p.get("cell") == cell and p is not old for p in pieces):
                     return refuse("Zelle ist schon belegt")

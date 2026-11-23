@@ -148,6 +148,31 @@ def run():
     a2.send(t="module", op="set", uid=bee, wax=7, rid=122)
     check("set mit gueltigem Wert ok", res(a2, rid=122)["ok"])
 
+    # --- T120: Clients ohne cell (aelterer Build): der Hub rechnet den Schluessel selbst; ungueltiges cell bleibt ein Fehler ---
+    from hub_test import cell_key, fire_together
+    old_pos = (80.0, 0.0, 80.0)
+    a2.send(t="module", op="place", id="wall", pos=list(old_pos), rot=0, rid=300)   # keine cell: alter Client
+    r = res(a2, rid=300)
+    check("T120: alte Nachricht (ohne cell) auf freie Zelle -> ok", r["ok"] and r["piece"]["cell"] == cell_key("wall", old_pos, 0), str(r.get("piece", r)))
+    a2.send(t="module", op="place", id="stonewall", pos=list(old_pos), rot=2, cell=cell_key("wall", old_pos, 2), rid=301)   # neuer Client, gleiche Kante
+    r = res(a2, rid=301)
+    check("T120: dieselbe Stelle mit neuem Client -> abgelehnt (gleicher Schluessel)", r["ok"] is False and "belegt" in r["reason"], r["reason"])
+    pos2 = (82.0, 0.0, 80.0)
+    fire_together([(a2, dict(t="module", op="place", id="wall", pos=list(pos2), rot=0, rid=302)),
+                   (b, dict(t="module", op="place", id="stonewall", pos=list(pos2), rot=0, cell=cell_key("wall", pos2, 0), rid=303))])
+    ra, rb = res(a2, rid=302), res(b, rid=303)
+    check("T120: alte und neue Nachricht, gleiche Zelle, selber Takt -> genau ein ok", [ra["ok"], rb["ok"]].count(True) == 1, "alt %s / neu %s" % (ra["ok"], rb["ok"]))
+    for k, bad in enumerate(["WALL:1", "wall 1", "", 5, None, "x" * 65, "wall:1;2"]):
+        a2.send(t="module", op="place", id="wall", pos=[90.0 + 2 * k, 0.0, 80.0], rot=0, cell=bad, rid=310 + k)
+        r = res(a2, rid=310 + k)
+        check("T120: ungueltiges cell %r bleibt Fehler (wird nicht ersetzt)" % (bad,), r["ok"] is False and "cell" in r["reason"], r["reason"])
+    pos3 = (120.0, 0.0, 120.0)
+    a2.send(t="module", op="place", id="wall", pos=list(pos3), rot=0, rid=330)
+    w3 = res(a2, rid=330)["piece"]
+    a2.send(t="module", op="replace", uid=w3["uid"], id="door", rid=331)   # replace ohne cell: Schluessel aus Stelle und Drehung des alten Moduls
+    r = res(a2, rid=331)
+    check("T120: replace ohne cell rechnet den Schluessel aus der alten Stelle", r["ok"] and r["piece"]["cell"] == cell_key("wall", pos3, 0), str(r.get("piece", r)))
+
     # --- Statik: Decke braucht eine Wand darunter ---
     place(a2, "ceiling", (60.0, 3.0, 60.0), cell="floor:120:12:120:0", rid=130)
     r = res(a2, rid=130)

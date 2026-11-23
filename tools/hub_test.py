@@ -11,6 +11,25 @@ import time
 from pathlib import Path
 
 
+def cell_key(place, pos, rot):
+    """Zellschluessel wie Builder.cell_key im Spiel (Art + Zelle in 0,5/0,25 m + Drehung mod 2, nur Waende). Testpositionen liegen nie auf einer Rundungskante."""
+    return "%s:%d:%d:%d:%d" % (place, round(pos[0] * 2), round(pos[1] * 4), round(pos[2] * 2), (rot % 2) if place == "wall" else 0)
+
+
+def fire_together(pairs):
+    """Schickt je Client eine Nachricht im selben Takt (Barriere, danach sofort send auf beiden Sockets)."""
+    barrier = threading.Barrier(len(pairs))
+
+    def go(c, msg):
+        barrier.wait()
+        c.send(**msg)
+    ts = [threading.Thread(target=go, args=p) for p in pairs]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join()
+
+
 def wait_listening(port, timeout=8.0):
     """Wartet, bis ein Dienst auf 127.0.0.1:port annimmt (statt fest zu schlafen: unter Last startet der Hub langsamer)."""
     end = time.time() + timeout
@@ -182,6 +201,24 @@ def main():
     ru = a.of("module", ok=False)
     check("Unsinn im Feld wird abgewiesen (mit Grund), Hub lebt", ru is not None and "Ungueltig" in ru["reason"], str(ru))
 
+    # --- T117-Nachtrag: verschiedene Module der gleichen Art auf derselben Zelle (der Fall aus dem Review, nicht nur floor gegen floor) ---
+    def race(rid_a, msg_a, rid_b, msg_b):
+        fire_together([(a, dict(t="module", op="place", rid=rid_a, **msg_a)), (b, dict(t="module", op="place", rid=rid_b, **msg_b))])
+        ra, rb = a.of("module", rid=rid_a), b.of("module", rid=rid_b)
+        return ra, rb
+
+    p1 = (70.0, 0.0, 70.0)
+    ra, rb = race(200, dict(id="wall", pos=list(p1), rot=0, cell=cell_key("wall", p1, 0)), 201, dict(id="stonewall", pos=list(p1), rot=0, cell=cell_key("wall", p1, 0)))
+    oks = [r["ok"] for r in (ra, rb)]
+    check("wall (Holz) gegen stonewall (Stein), rot 0, gleiche Zelle, selber Takt: genau ein ok", oks.count(True) == 1, "A %s / B %s" % tuple(oks))
+    p2 = (72.0, 0.0, 70.0)
+    ra, rb = race(202, dict(id="wall", pos=list(p2), rot=0, cell=cell_key("wall", p2, 0)), 203, dict(id="wall", pos=list(p2), rot=2, cell=cell_key("wall", p2, 2)))
+    oks = [r["ok"] for r in (ra, rb)]
+    check("Gegenprobe: wall rot 0 gegen wall rot 2 (gleiche Kante): genau ein ok", oks.count(True) == 1 and cell_key("wall", p2, 0) == cell_key("wall", p2, 2), "A %s / B %s" % tuple(oks))
+    p3 = (74.0, 0.0, 70.0)
+    ra, rb = race(204, dict(id="wall", pos=list(p3), rot=0, cell=cell_key("wall", p3, 0)), 205, dict(id="wall", pos=list(p3), rot=1, cell=cell_key("wall", p3, 1)))
+    oks = [r["ok"] for r in (ra, rb)]
+    check("Gegenprobe zur Gegenprobe: wall rot 0 und rot 1 (rechtwinklig): beide ok, verschiedene Schluessel", oks == [True, True] and cell_key("wall", p3, 0) != cell_key("wall", p3, 1), "A %s / B %s" % tuple(oks))
     # --- Spielzeit ---
     ta = a.of("time")
     tb = b.of("time")
