@@ -32,6 +32,7 @@ MAX_CHAT = 200
 MAX_LINE = 64 * 1024
 RATE_PER_S = 20      # T123: Nachrichten je Client und Sekunde (Dauer) ...
 RATE_BURST = 50      # ... und kurze Spitze
+STAT_S = float(os.environ.get("PW_STAT_S", "10"))   # T135: Abstand der STAT-Zeilen im Log
 PONY_SAVE_S = 30.0         # T134: Herden hoechstens alle 30 s in den Hub-Stand schreiben
 SIM_SPEED = float(os.environ.get("PW_SIM_SPEED", "1.0"))   # Pruefstand: Ponyzeit schneller laufen lassen (nur fuer Tests)
 CREATURE_TICK_S = 0.1      # T133: Kreaturen mit 10 Hz
@@ -140,6 +141,9 @@ class HubWorld:
         self.dirty = False
         self.lease_failures = 0   # T118: Fehlschlaege beim Halten der Sperre in Folge
         self.blocked = False      # ab 3 Fehlschlaegen: keine neuen Joins
+        self.n_in = 0            # T135: Nachrichten ein/aus seit dem letzten STAT-Eintrag im Log
+        self.n_out = 0
+        self.stat_t = time.monotonic()
         self.creatures = None    # T133: CreatureSim, erst nach creature_init eines Clients (der Hub kennt das Gelaende nicht)
         self.ponies = None       # T134: PonySim (Herden), aus dem Hub-Stand oder nach pony_init eines Clients
         self.pony_last = time.monotonic()
@@ -495,6 +499,20 @@ class HubWorld:
                 if mine:
                     c.send({"t": "creatures", "list": mine})
 
+    def stat_tick(self):
+        """T135: alle STAT_S Sekunden eine Zeile mit Nachrichtenrate ein/aus ins Log (nur, wenn Spieler da sind)."""
+        now = time.monotonic()
+        if now - self.stat_t < STAT_S:
+            return
+        dt = now - self.stat_t
+        if self.clients:
+            sys.stderr.write("%s STAT %s: %d Spieler, ein %.0f/s, aus %.0f/s, %d Kreaturen aktiv, Ponys %s\n" % (
+                time.strftime("%H:%M:%S"), self.name, len(self.clients), self.n_in / dt, self.n_out / dt,
+                sum(1 for c in (self.creatures.list if self.creatures else []) if c.active), len(self.ponies.list) if self.ponies else 0))
+            sys.stderr.flush()
+        self.n_in = self.n_out = 0
+        self.stat_t = now
+
     def ponies_tick(self):
         now = time.monotonic()
         if self.ponies is None:
@@ -550,6 +568,8 @@ class Client:
         return {"id": self.id, "name": self.name, "color": self.color, "by": self.by}
 
     def send(self, msg):
+        if self.world is not None:
+            self.world.n_out += 1
         if self.alive:
             try:
                 self.out.put_nowait(msg)
@@ -610,6 +630,8 @@ class Handler(socketserver.StreamRequestHandler):
                 self.reject(c, "Zu viele Nachrichten (Grenze %d/s, Spitze %d) - getrennt" % (RATE_PER_S, RATE_BURST))
                 return
             tokens -= 1.0
+            if c.world is not None:
+                c.world.n_in += 1
             if len(line) > MAX_LINE:
                 c.send({"t": "error", "reason": "Zeile zu lang"})
                 return
@@ -901,6 +923,7 @@ def ticker(hub):
                             others = [p for p in moved if p["id"] != c.id]
                             if others:
                                 c.send({"t": "pos", "players": others})
+                    w.stat_tick()
                     w.creatures_tick()
                     w.ponies_tick()
                     if time.monotonic() - last_time >= TIME_TICK_S and w.clients:
