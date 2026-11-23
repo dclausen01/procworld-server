@@ -7,6 +7,7 @@ Der Hub ist Autoritaet ueber die Module und schreibt data/<welt>/save.json im Fo
 Inventar, Kreaturen usw. bleiben bei den Clients. Siehe docs/multiplayer-stufe2.md im Spielrepo.
 """
 import hashlib
+import math
 import hmac
 import json
 import queue
@@ -31,9 +32,63 @@ SAVE_DELAY_S = 2.0
 LEASE_TTL_S = 60.0      # Hub-Sperre; wird alle LEASE_REFRESH_S erneuert, faellt nach einem Absturz von selbst weg
 LEASE_REFRESH_S = 15.0
 HOURS_PER_SECOND = 24.0 / 7200.0   # wie TimeOfDay im Spiel (DAY_SECONDS = 7200)
-CELL_EPS = 0.05                    # gleiche Zelle: gleiches Modul, Abstand < 5 cm, gleiche Drehung
 COLORS = ["#e6194b", "#3cb44b", "#4363d8", "#f58231", "#911eb4", "#46f0f0", "#f032e6", "#bcf60c"]
 STATES = ("walk", "swim", "sit", "climb", "boat")
+
+
+def load_modules(path):
+    """Modulliste aus dem Spiel (modules.json, erzeugt von tools/export_modules.gd): einzige Quelle fuer id, Art, Hoehe, Grundflaeche, needs, replaces."""
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))["modules"]
+    except (OSError, ValueError, KeyError) as e:
+        sys.exit("Modulliste %s nicht lesbar (%s) - tools/export_modules.gd im Spiel ausfuehren" % (path, e))
+    return data
+
+
+CELL_RE = __import__("re").compile(r"^[a-z0-9_.:|\-]{1,64}$")
+PID_RE = __import__("re").compile(r"^[A-Za-z0-9]{4,16}$")
+FIELD_MAX = 1000.0       # wax / honey
+
+
+def display(by):
+    """Anzeigename aus der Erbauer-Kennung name#kurzid."""
+    return by.split("#", 1)[0] if by else "Gemeinschaftsbau"
+
+
+def footprints_touch(mods, a, am, b, bm, margin=0.3):
+    """Wie Builder._footprints_touch: beruehrt die Grundflaeche von a (5x5 Stichproben je Quader) die von b (Rand `margin`)?"""
+    ta = a["rot"] * math.pi * 0.5
+    ca, sa = math.cos(ta), math.sin(ta)
+    tb = -b["rot"] * math.pi * 0.5
+    cb, sb = math.cos(tb), math.sin(tb)
+    for box in am["boxes"]:
+        for i in range(5):
+            for j in range(5):
+                lx = box["c"][0] + (i / 4.0 - 0.5) * box["s"][0]
+                lz = box["c"][2] + (j / 4.0 - 0.5) * box["s"][2]
+                wx = a["pos"][0] + lx * ca + lz * sa          # Basis(UP, theta) * l
+                wz = a["pos"][2] - lx * sa + lz * ca
+                dx, dz = wx - b["pos"][0], wz - b["pos"][2]
+                bx = dx * cb + dz * sb                         # inverse Drehung von b
+                bz = -dx * sb + dz * cb
+                for bb in bm["boxes"]:
+                    if abs(bx - bb["c"][0]) <= bb["s"][0] * 0.5 + margin and abs(bz - bb["c"][2]) <= bb["s"][2] * 0.5 + margin:
+                        return True
+    return False
+
+
+def wall_below(mods, piece, others):
+    """Statik (Builder._wall_below): steht unter der Platte mindestens eine Wand, deren Oberkante an der Plattenunterseite liegt (+-0,1 m)?"""
+    pm = mods[piece["id"]]
+    for o in others:
+        om = mods.get(o["id"])
+        if om is None or om["place"] != "wall":
+            continue
+        if abs(o["pos"][1] + om["height"] - piece["pos"][1]) > 0.1:
+            continue
+        if footprints_touch(mods, piece, pm, o, om):
+            return True
+    return False
 
 
 def skeleton(seed, gen):
@@ -51,8 +106,9 @@ def num(v, lo=-1e7, hi=1e7):
 
 
 class HubWorld:
-    def __init__(self, base: stage1.World):
+    def __init__(self, base: stage1.World, mods):
         self.base = base
+        self.mods = mods
         self.name = base.name
         self.lock = threading.RLock()
         self.clients = {}        # id -> Client
@@ -196,7 +252,8 @@ class Client:
         self.sock = sock
         self.world = None
         self.id = 0
-        self.name = ""
+        self.name = ""        # Anzeigename (im Chat, am Schild); bei Dopplung "Name (2)"
+        self.by = ""          # stabile Erbauer-Kennung name#kurzid (T117)
         self.color = ""
         self.pos = None              # letzte Position (dict)
         self.pos_sent = True
@@ -204,7 +261,7 @@ class Client:
         self.alive = True
 
     def info(self):
-        return {"id": self.id, "name": self.name, "color": self.color}
+        return {"id": self.id, "name": self.name, "color": self.color, "by": self.by}
 
     def send(self, msg):
         if self.alive:
@@ -305,8 +362,17 @@ class Handler(socketserver.StreamRequestHandler):
                 if w.load_from_disk():
                     sys.stderr.write("%s %s: save.json wurde extern veraendert - neu gelesen (%d Module)\n" % (time.strftime("%H:%M:%S"), w.name, len(w.pieces())))
                     sys.stderr.flush()
-            if any(o.name.lower() == name.lower() for o in w.clients.values()):
-                return self.reject(c, "Name ist schon in Benutzung")
+            pid = str(msg.get("pid", ""))
+            if not PID_RE.match(pid):
+                pid = "s" + secrets.token_hex(4)   # ohne Kennung: nur fuer diese Sitzung, nie als Eigentuemer eines frueheren Moduls
+            by = "%s#%s" % (name, pid)
+            if any(o.by == by for o in w.clients.values()):
+                return self.reject(c, "Diese Kennung ist schon verbunden")
+            shown, k = name, 1
+            while any(o.name.lower() == shown.lower() for o in w.clients.values()):
+                k += 1
+                shown = "%s (%d)" % (name, k)
+            name = shown
             if w.state is None:
                 cr = msg.get("create")
                 if not isinstance(cr, dict) or "seed" not in cr or not isinstance(cr.get("gen"), dict):
@@ -321,10 +387,11 @@ class Handler(socketserver.StreamRequestHandler):
             c.id = w.next_id
             w.next_id += 1
             c.name = name
+            c.by = by
             c.color = COLORS[(c.id - 1) % len(COLORS)]
             others = w.roster()
             w.clients[c.id] = c
-            c.send({"t": "welcome", "id": c.id, "name": name, "color": c.color, "seed": w.state["seed"],
+            c.send({"t": "welcome", "id": c.id, "name": name, "by": by, "color": c.color, "seed": w.state["seed"],
                     "gen": w.state["gen"], "time": w.game_time(), "hps": HOURS_PER_SECOND,
                     "modules": w.pieces(), "next_uid": w.state["builder"]["next_uid"],
                     "players": others, "hub": HUB_VERSION})
@@ -381,61 +448,116 @@ class Handler(socketserver.StreamRequestHandler):
         def refuse(reason):
             c.send({"t": "module", "ok": False, "op": op, "rid": rid, "uid": msg.get("uid"), "reason": reason})
 
+        def fields_of(m, mod):
+            """Optionale Felder pruefen (Typ und Bereich); gibt dict oder wirft ValueError mit Grund."""
+            out = {}
+            if "open" in m:
+                if not isinstance(m["open"], bool):
+                    raise ValueError("open muss true/false sein")
+                if not mod["leaf"]:
+                    raise ValueError("%s hat kein Tuerblatt (open)" % m.get("id", "Modul"))
+                out["open"] = m["open"]
+            for k in ("wax", "honey"):
+                if k in m:
+                    v = m[k]
+                    if isinstance(v, bool) or not isinstance(v, (int, float)) or v != v or not (0.0 <= v <= FIELD_MAX):
+                        raise ValueError("%s muss eine Zahl 0..%d sein" % (k, int(FIELD_MAX)))
+                    if not mod["produces"]:
+                        raise ValueError("Modul hat kein %s" % k)
+                    out[k] = float(v)
+            return out
+
+        def pos_of(m):
+            pos = m["pos"]
+            if not isinstance(pos, list) or len(pos) != 3:
+                raise ValueError("pos braucht 3 Zahlen")
+            return [num(v, -1e5, 1e5) for v in pos]
+
+        def cell_of(m):
+            cell = m.get("cell")
+            if not isinstance(cell, str) or not CELL_RE.match(cell):
+                raise ValueError("cell fehlt oder ist ungueltig (Zellschluessel vom Client)")
+            return cell
+
         with w.lock:
             pieces = w.pieces()
-            if op == "place":
-                mid = str(msg["id"])[:40]
-                pos = [num(v, -1e5, 1e5) for v in msg["pos"]]
-                if len(pos) != 3:
-                    raise ValueError("pos braucht 3 Zahlen")
-                rot = int(msg.get("rot", 0))
-                if not 0 <= rot <= 3:
-                    raise ValueError("rot 0..3")
-                rep = msg.get("replaces")
-                old = None
-                if rep is not None and int(rep) >= 0:      # z. B. Tuer ersetzt Wand: erst den Erbauer-Test, dann tauschen
-                    old = w.piece(int(rep))
+            mods = w.mods
+            try:
+                if op == "place":
+                    mid = str(msg["id"])
+                    mod = mods.get(mid)
+                    if mod is None or mod["vehicle"]:
+                        return refuse("Unbekanntes Modul")
+                    pos = pos_of(msg)
+                    rot = int(msg.get("rot", 0))
+                    if not 0 <= rot <= 3:
+                        raise ValueError("rot 0..3")
+                    cell = cell_of(msg)
+                    extra = fields_of(msg, mod)
+                    if any(p.get("cell") == cell for p in pieces):
+                        return refuse("Zelle ist schon belegt")
+                    piece = {"uid": 0, "id": mid, "pos": pos, "rot": rot, "cell": cell, "by": c.by, **extra}
+                    if mod["needs"] == "wall_below" and not wall_below(mods, piece, pieces):
+                        return refuse("Statik: %s braucht Waende darunter" % mid)
+                    piece["uid"] = w.state["builder"]["next_uid"]
+                    w.state["builder"]["next_uid"] = piece["uid"] + 1
+                    pieces.append(piece)
+                    w.broadcast({"t": "module", "ok": True, "op": "place", "rid": rid, "piece": piece, "by": c.by, "by_id": c.id})
+                elif op == "replace":
+                    old = w.piece(int(msg["uid"]))
                     if old is None:
                         return refuse("Das zu ersetzende Modul gibt es nicht (mehr)")
-                    if old.get("by", "") and old["by"] != c.name:
-                        return refuse("Fremdes Modul von %s - nur der Erbauer darf es ersetzen" % old["by"])
-                for p in pieces:
-                    if p is old:
-                        continue
-                    if p["id"] == mid and p["rot"] == rot and all(abs(a - b) < CELL_EPS for a, b in zip(p["pos"], pos)):
+                    if old.get("by", "") and old["by"] != c.by:
+                        return refuse("Fremdes Modul von %s - nur der Erbauer darf es ersetzen" % display(old["by"]))
+                    mid = str(msg["id"])
+                    mod = mods.get(mid)
+                    if mod is None or mod["vehicle"]:
+                        return refuse("Unbekanntes Modul")
+                    if old["id"] not in mod["replaces"]:
+                        return refuse("%s ersetzt kein %s" % (mid, old["id"]))
+                    cell = cell_of(msg)
+                    extra = fields_of(msg, mod)
+                    if any(p.get("cell") == cell and p is not old for p in pieces):
                         return refuse("Zelle ist schon belegt")
-                if old is not None:
+                    new = {"uid": 0, "id": mid, "pos": old["pos"], "rot": old["rot"], "cell": cell, "by": c.by, **extra}
+                    rest = [p for p in pieces if p is not old]
+                    if mod["needs"] == "wall_below" and not wall_below(mods, new, rest):
+                        return refuse("Statik: %s braucht Waende darunter" % mid)
+                    for p in rest + [new]:   # Statik danach: keine Decke darf ihre Wand verlieren
+                        pm = mods.get(p["id"])
+                        if pm and pm["needs"] == "wall_below" and not wall_below(mods, p, [q for q in rest + [new] if q is not p]):
+                            return refuse("Statik: eine Decke verliert ihre Wand")
+                    new["uid"] = w.state["builder"]["next_uid"]
+                    w.state["builder"]["next_uid"] = new["uid"] + 1
                     pieces.remove(old)
-                    w.broadcast({"t": "module", "ok": True, "op": "remove", "rid": rid, "uid": old["uid"], "by": c.name, "by_id": c.id, "replaced": True})
-                uid = w.state["builder"]["next_uid"]
-                w.state["builder"]["next_uid"] = uid + 1
-                piece = {"uid": uid, "id": mid, "pos": pos, "rot": rot, "by": c.name}
-                for k in ("open", "wax", "honey"):
-                    if k in msg:
-                        piece[k] = msg[k]
-                pieces.append(piece)
-                w.broadcast({"t": "module", "ok": True, "op": "place", "rid": rid, "piece": piece, "by": c.name, "by_id": c.id}, skip=None)
-            elif op == "remove":
-                p = w.piece(int(msg["uid"]))
-                if p is None:
-                    return refuse("Modul gibt es nicht (mehr)")
-                owner = p.get("by", "")
-                if owner and owner != c.name:
-                    return refuse("Fremdes Modul von %s - nur der Erbauer darf es abreissen" % owner)
-                pieces.remove(p)
-                w.broadcast({"t": "module", "ok": True, "op": "remove", "rid": rid, "uid": p["uid"], "by": c.name, "by_id": c.id})
-            elif op == "set":
-                p = w.piece(int(msg["uid"]))
-                if p is None:
-                    return refuse("Modul gibt es nicht (mehr)")
-                changed = {}
-                for k in ("open", "wax", "honey"):
-                    if k in msg:
-                        p[k] = msg[k]
-                        changed[k] = msg[k]
-                w.broadcast({"t": "module", "ok": True, "op": "set", "rid": rid, "uid": p["uid"], "set": changed, "by": c.name, "by_id": c.id})
-            else:
-                raise ValueError("op muss place, remove oder set sein")
+                    pieces.append(new)
+                    w.broadcast({"t": "module", "ok": True, "op": "replace", "rid": rid, "uid": old["uid"], "piece": new, "by": c.by, "by_id": c.id})
+                elif op == "remove":
+                    p = w.piece(int(msg["uid"]))
+                    if p is None:
+                        return refuse("Modul gibt es nicht (mehr)")
+                    owner = p.get("by", "")
+                    if owner and owner != c.by:
+                        return refuse("Fremdes Modul von %s - nur der Erbauer darf es abreissen" % display(owner))
+                    pieces.remove(p)
+                    w.broadcast({"t": "module", "ok": True, "op": "remove", "rid": rid, "uid": p["uid"], "by": c.by, "by_id": c.id,
+                                 "community": not owner})
+                elif op == "set":
+                    p = w.piece(int(msg["uid"]))
+                    if p is None:
+                        return refuse("Modul gibt es nicht (mehr)")
+                    mod = mods.get(p["id"])
+                    if mod is None:
+                        return refuse("Unbekanntes Modul")
+                    changed = fields_of(msg, mod)
+                    if not changed:
+                        return refuse("Nichts zu aendern (open, wax oder honey)")
+                    p.update(changed)
+                    w.broadcast({"t": "module", "ok": True, "op": "set", "rid": rid, "uid": p["uid"], "set": changed, "by": c.by, "by_id": c.id})
+                else:
+                    raise ValueError("op muss place, replace, remove oder set sein")
+            except (ValueError, KeyError, TypeError) as e:
+                return refuse("Ungueltig: %s" % (e.args[0] if e.args else type(e).__name__))
             w.schedule_save()
 
 
@@ -479,7 +601,8 @@ def main():
     import os
     env.update({k: v for k, v in os.environ.items() if k.startswith(("PW_", "WORLD_"))})
     root = Path(env.get("PW_DATA", stage1.HERE / "data"))
-    worlds = {k[6:]: HubWorld(stage1.World(k[6:], v, root)) for k, v in env.items() if k.startswith("WORLD_") and v}
+    mods = load_modules(env.get("PW_MODULES", stage1.HERE / "modules.json"))
+    worlds = {k[6:]: HubWorld(stage1.World(k[6:], v, root), mods) for k, v in env.items() if k.startswith("WORLD_") and v}
     if not worlds:
         sys.exit("Keine Welt konfiguriert: in .env eine Zeile WORLD_<name>=<passwort> eintragen")
     bind = env.get("PW_BIND") or stage1.tailscale_ip()

@@ -62,7 +62,7 @@ def join(name, create=True):
 
 
 def names(mods):
-    return sorted(m.get("by", "") for m in mods)
+    return sorted(m.get("by", "").split("#")[0] for m in mods)
 
 
 def edit_save(by, uid, x):
@@ -78,7 +78,7 @@ try:
     start("hub")
     # --- 1. Hub haelt die Sperre ---
     c, w = join("Anna")
-    c.send(t="module", op="place", id="floor", pos=[1.0, 3.0, 1.0], rot=0, rid=1)
+    c.send(t="module", op="place", id="floor", pos=[1.0, 3.0, 1.0], rot=0, cell="floor:2:12:2:0", rid=1)
     c.of("module", op="place")
     time.sleep(2.6)   # Speichern (2 s Verzoegerung)
     code, body = http("POST", "/lease", json.dumps({"name": "Stufe1-Spieler", "minuten": 5}).encode())
@@ -120,7 +120,7 @@ try:
     # --- 4. Hub mit 1 Spieler, Datei extern geaendert, Hub schreibt ---
     ext = edit_save("Fremd", 70, 40.0)
     SAVE.write_bytes(ext)
-    c.send(t="module", op="place", id="floor", pos=[9.0, 3.0, 9.0], rot=0, rid=9)
+    c.send(t="module", op="place", id="floor", pos=[9.0, 3.0, 9.0], rot=0, cell="floor:18:12:18:0", rid=9)
     c.of("module", op="place")
     rs = c.of("resync", timeout=6.0)
     time.sleep(0.5)

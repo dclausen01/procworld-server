@@ -32,7 +32,7 @@ if a.chat:
     s.sendall((json.dumps({"t": "chat", "text": a.chat}) + "\n").encode())
 if a.place:
     pid, x, y, z, rot = a.place
-    s.sendall((json.dumps({"t": "module", "op": "place", "id": pid, "pos": [float(x), float(y), float(z)], "rot": int(rot), "rid": 1}) + "\n").encode())
+    s.sendall((json.dumps({"t": "module", "op": "place", "id": pid, "pos": [float(x), float(y), float(z)], "rot": int(rot), "cell": "%s:%d:%d:%d:%d" % (pid, round(float(x) * 2), round(float(y) * 4), round(float(z) * 2), int(rot) % 2), "rid": 1}) + "\n").encode())
 import threading
 
 
@@ -70,7 +70,7 @@ if a.burst:
     for i in range(a.burst):
         t = time.time() * 1000.0
         sent.append("%d %.3f" % (i, t))
-        s.sendall((json.dumps({"t": "module", "op": "place", "id": "floor", "pos": [600.0 + 4 * i, 5.0, 600.0], "rot": 0, "rid": i}) + "\n").encode())
+        s.sendall((json.dumps({"t": "module", "op": "place", "id": "floor", "pos": [600.0 + 4 * i, 5.0, 600.0], "rot": 0, "cell": "floor:%d:20:1200:0" % (1200 + 8 * i), "rid": i}) + "\n").encode())
         s.sendall((json.dumps({"t": "chat", "text": "n=%d" % i}) + "\n").encode())
         time.sleep(a.gap)
     Path(a.sent_file).write_text("\n".join(sent))

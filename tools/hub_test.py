@@ -101,8 +101,10 @@ def main():
     check("A bekommt B in players", pa and pa["player"]["name"] == "Ben" and len(pa["players"]) == 2, str(pa["player"]) if pa else "")
     dup = C(host, port)
     dup.send(t="join", name="anna", welt=welt, passwort=pw)
-    r = dup.of("reject")
-    check("doppelter Name abgelehnt", r is not None, str(r))
+    r = dup.of("reject", timeout=0.5)
+    wd = dup.of("welcome")
+    check("gleicher Anzeigename erlaubt, wird unterscheidbar (Name (2))", r is None and wd is not None and wd["name"] == "anna (2)" and wd["by"] != wa["by"], str(wd["name"]) if wd else "")
+    dup.close()
 
     # --- Positionen: 10 Hz, Verzoegerung (Ankunftszeit bei B minus Sendezeit bei A) ---
     for i in range(40):
@@ -136,32 +138,37 @@ def main():
     check("200 Zeichen gehen durch", a.of("chat") is not None)
 
     # --- Module ---
-    a.send(t="module", op="place", id="floor", pos=[12.0, 3.0, -4.0], rot=1, rid=1)
+    a.send(t="module", op="place", id="floor", pos=[12.0, 3.0, -4.0], rot=1, cell="floor:24:12:-8:1", rid=1)
     ma = a.of("module", op="place")
     mb = b.of("module", op="place")
-    check("A setzt Modul, B bekommt es mit Erbauer", ma and mb and mb["piece"]["by"] == "Anna" and mb["piece"]["pos"] == [12.0, 3.0, -4.0] and mb["piece"]["rot"] == 1 and mb["rid"] == 1, str(mb))
+    check("A setzt Modul, B bekommt es mit Erbauer", ma and mb and mb["piece"]["by"].startswith("Anna#") and mb["piece"]["pos"] == [12.0, 3.0, -4.0] and mb["piece"]["rot"] == 1 and mb["rid"] == 1, str(mb))
     uid = mb["piece"]["uid"] if mb else -1
-    b.send(t="module", op="place", id="floor", pos=[12.0, 3.0, -4.0], rot=1, rid=2)
+    b.send(t="module", op="place", id="floor", pos=[12.0, 3.0, -4.0], rot=1, cell="floor:24:12:-8:1", rid=2)
     r = b.of("module", ok=False)
     check("Zelle doppelt -> Ablehnung", r and "belegt" in r["reason"] and r["rid"] == 2, str(r))
     check("Ablehnung geht nur an den Absender", a.of("module", timeout=0.3, ok=False) is None)
     b.send(t="module", op="remove", uid=uid, rid=3)
     r = b.of("module", ok=False)
     check("B darf A's Modul nicht abreissen (mit Grund)", r and "Anna" in r["reason"], str(r))
-    a.send(t="module", op="set", uid=uid, open=True)
+    a.send(t="module", op="place", id="doorleaf", pos=[30.0, 0.0, 30.0], rot=0, cell="wall:60:0:60:0", rid=20)
+    md = a.of("module", op="place"); b.of("module", op="place")
+    a.send(t="module", op="set", uid=md["piece"]["uid"], open=True)
     check("Tuer-/Zustandswechsel geht an alle", b.of("module", op="set") is not None)
-    a.send(t="module", op="place", id="wall", pos=[1.0, 0.0, 1.0], rot=0, rid=4)
+    a.send(t="module", op="remove", uid=md["piece"]["uid"], rid=21)
+    a.of("module", op="remove"); b.of("module", op="remove")
+    a.send(t="module", op="place", id="wall", pos=[1.0, 0.0, 1.0], rot=0, cell="wall:2:0:2:0", rid=4)
     a.of("module", op="place"); b.of("module", op="place")
-    b.send(t="module", op="place", id="beam", pos=[2.0, 0.0, 2.0], rot=0, rid=5)
+    b.send(t="module", op="place", id="stonewall", pos=[2.0, 0.0, 2.0], rot=0, cell="wall:4:0:4:0", rid=5)
     mb2 = b.of("module", op="place")
     b.send(t="module", op="remove", uid=mb2["piece"]["uid"], rid=6)
     check("B darf sein eigenes abreissen", b.of("module", op="remove", ok=True) is not None and a.of("module", op="remove") is not None)
     a.send(t="module", op="remove", uid=uid, rid=7)
     check("A darf sein eigenes abreissen", a.of("module", op="remove", ok=True) is not None and b.of("module", op="remove") is not None)
-    a.send(t="module", op="place", id="floor", pos=[20.0, 3.0, 20.0], rot=2, rid=8)
+    a.send(t="module", op="place", id="floor", pos=[20.0, 3.0, 20.0], rot=2, cell="floor:40:12:40:0", rid=8)
     a.of("module", op="place"); b.of("module", op="place")
-    a.send(t="module", op="place", id="floor", pos="kaputt", rid=9)
-    check("Unsinn im Feld wird abgewiesen, Hub lebt", a.of("error") is not None)
+    a.send(t="module", op="place", id="floor", pos="kaputt", cell="floor:x", rid=9)
+    ru = a.of("module", ok=False)
+    check("Unsinn im Feld wird abgewiesen (mit Grund), Hub lebt", ru is not None and "Ungueltig" in ru["reason"], str(ru))
 
     # --- Spielzeit ---
     ta = a.of("time")
@@ -178,7 +185,11 @@ def main():
 
     # --- Austritt ---
     b.close()
-    pl = a.of("players", event="leave")
+    pl = None
+    for _ in range(3):
+        pl = a.of("players", event="leave")
+        if pl and pl["player"]["name"] == "Ben":
+            break
     check("Austritt von B bei A gemeldet", pl and pl["player"]["name"] == "Ben" and len(pl["players"]) == 1, str(pl))
     a.close()
     time.sleep(0.8)
@@ -187,7 +198,7 @@ def main():
         ok = sp.is_file()
         d = json.loads(sp.read_text()) if ok else {}
         pieces = d.get("builder", {}).get("pieces", [])
-        check("nach letztem Austritt: save.json mit A's Modul", any(p.get("by") == "Anna" and p["pos"] == [20.0, 3.0, 20.0] for p in pieces), "%d Module, seed %s" % (len(pieces), d.get("seed")))
+        check("nach letztem Austritt: save.json mit A's Modul", any(p.get("by", "").startswith("Anna#") and p["pos"] == [20.0, 3.0, 20.0] for p in pieces), "%d Module, seed %s" % (len(pieces), d.get("seed")))
         check("save.json im Stufe-1-Format (Pflichtfelder)", all(k in d for k in ["seed", "gen", "player", "hour", "inventory", "builder", "gathering", "poi", "funde", "quest"]), "")
     for k, v in metrics.items():
         print("METRIC %s %.3f" % (k, v))
