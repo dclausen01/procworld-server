@@ -27,10 +27,13 @@ grep -q 'sperre_rest_s' "$T/out" && grep -q 'Test-A' "$T/out" && ok "409 nennt S
 
 printf '{"version":1,"seed":4711,"umlaut":"äöü","pad":"%s"}' "$(head -c 3000 /dev/zero | tr '\0' x)" > "$T/save1.json"
 printf '{"version":1,"seed":4711,"module":["wand"]}' > "$T/save2.json"
+REV=$(curl -s "${AUTH[@]}" "$URL/meta?$Q" | sed -n 's/.*"rev": *\([0-9]*\).*/\1/p'); REV=${REV:-0}
 expect 403 "PUT ohne Sperre" "${AUTH[@]}" -X PUT --data-binary @"$T/save1.json" "$URL/save?$Q"
 expect 403 "PUT mit falschem Token" "${AUTH[@]}" -H "X-Lease-Token: 00" -X PUT --data-binary @"$T/save1.json" "$URL/save?$Q"
-expect 200 "PUT 1 mit Sperre" "${AUTH[@]}" -H "X-Lease-Token: $TOKEN" -X PUT --data-binary @"$T/save1.json" "$URL/save?$Q"
-expect 200 "PUT 2 mit Sperre" "${AUTH[@]}" -H "X-Lease-Token: $TOKEN" -X PUT --data-binary @"$T/save2.json" "$URL/save?$Q"
+expect 428 "PUT ohne If-Match (Revision fehlt)" "${AUTH[@]}" -H "X-Lease-Token: $TOKEN" -X PUT --data-binary @"$T/save1.json" "$URL/save?$Q"
+expect 200 "PUT 1 mit Sperre" "${AUTH[@]}" -H "X-Lease-Token: $TOKEN" -H "If-Match: $REV" -X PUT --data-binary @"$T/save1.json" "$URL/save?$Q"
+expect 409 "PUT mit veralteter Revision" "${AUTH[@]}" -H "X-Lease-Token: $TOKEN" -H "If-Match: $REV" -X PUT --data-binary @"$T/save2.json" "$URL/save?$Q"
+expect 200 "PUT 2 mit Sperre" "${AUTH[@]}" -H "X-Lease-Token: $TOKEN" -H "If-Match: $((REV+1))" -X PUT --data-binary @"$T/save2.json" "$URL/save?$Q"
 expect 400 "PUT mit Unsinn" "${AUTH[@]}" -H "X-Lease-Token: $TOKEN" -X PUT --data-binary 'kein json' "$URL/save?$Q"
 
 expect 200 "GET save" "${AUTH[@]}" "$URL/save?$Q"

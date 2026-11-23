@@ -45,9 +45,9 @@ def stop(which):
     procs[which].wait(10)
 
 
-def http(method, path, body=None, token=None):
+def http(method, path, body=None, token=None, extra=None):
     req = urllib.request.Request("http://127.0.0.1:%d%s?welt=testwelt" % (HTTP_PORT, path), data=body, method=method,
-                                 headers={"Authorization": "Bearer test", **({"X-Lease-Token": token} if token else {})})
+                                 headers={"Authorization": "Bearer test", **({"X-Lease-Token": token} if token else {}), **(extra or {})})
     try:
         with urllib.request.urlopen(req, timeout=5) as r:
             return r.status, r.read()
@@ -98,7 +98,8 @@ try:
     code, body = http("POST", "/lease", json.dumps({"name": "Stufe1-Spieler", "minuten": 5}).encode())
     token = json.loads(body).get("token")
     check("Hub gestoppt: Sperre wieder frei, Stufe 1 bekommt sie", code == 200 and token, str(code))
-    code, _ = http("PUT", "/save", edit_save("Extern", 50, 20.0), token=token)
+    rev = json.loads(http("GET", "/meta")[1])["rev"]
+    code, _ = http("PUT", "/save", edit_save("Extern", 50, 20.0), token=token, extra={"If-Match": str(rev)})
     http("DELETE", "/lease", token=token)
     check("externer Stufe-1-Upload ok", code == 200, str(code))
     start("hub")

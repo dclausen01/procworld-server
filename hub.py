@@ -166,9 +166,12 @@ class HubWorld:
                     hist = self.base.dir / "history"
                     dst = hist / ("save-%s-%d.json" % (time.strftime("%Y%m%d-%H%M%S"), time.time_ns() % 1000000))
                     shutil.copy2(sp, dst)
-                    for old in sorted(hist.glob("save-*.json"))[:-stage1.HISTORY_MAX]:
-                        old.unlink()
+                    stage1.prune_history(hist)
+                cur_rev = self.base.rev()
                 stage1.atomic_write(sp, data)
+                meta = self.base.read_meta()
+                meta.update({"zuletzt_von": "Hub", "zuletzt_zeit": int(time.time()), "bytes": len(data), "sha256": self.sha(data)})
+                self.base.bump_rev(meta, cur_rev)   # T116: auch Hub-Schreiben erhoeht die Revision
                 self.file_hash = self.sha(data)
                 self.dirty = False
             sys.stderr.write("%s Stand %s gespeichert (%d Module)\n" % (time.strftime("%H:%M:%S"), self.name, len(self.pieces())))
