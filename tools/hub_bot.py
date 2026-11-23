@@ -14,6 +14,10 @@ ap.add_argument("--pos-file", nargs=3)           # Datei "x y z", Versatz dx dz
 ap.add_argument("--chat")
 ap.add_argument("--place", nargs=5)
 ap.add_argument("--hold", type=float, default=0.0)
+ap.add_argument("--burst", type=int, default=0)       # N Module + N Chatzeilen "n=i" im Abstand --gap (nach --go-file), Sendezeiten nach --sent-file
+ap.add_argument("--gap", type=float, default=0.15)
+ap.add_argument("--go-file")
+ap.add_argument("--sent-file")
 ap.add_argument("--lat-file")                     # Datei "uid x y z rot t_call_ms": Netzverzoegerung der ersten place-Bestaetigung messen
 a = ap.parse_args()
 host, port = a.addr.rsplit(":", 1)
@@ -58,6 +62,18 @@ if a.pos_file:
     time.sleep(0.2)
     x, y, z = map(float, p.read_text().split())
     pos = [x + float(a.pos_file[1]), y, z + float(a.pos_file[2])]
+if a.burst:
+    gf = Path(a.go_file)
+    while not gf.exists():
+        time.sleep(0.05)
+    sent = []
+    for i in range(a.burst):
+        t = time.time() * 1000.0
+        sent.append("%d %.3f" % (i, t))
+        s.sendall((json.dumps({"t": "module", "op": "place", "id": "floor", "pos": [600.0 + 4 * i, 5.0, 600.0], "rot": 0, "rid": i}) + "\n").encode())
+        s.sendall((json.dumps({"t": "chat", "text": "n=%d" % i}) + "\n").encode())
+        time.sleep(a.gap)
+    Path(a.sent_file).write_text("\n".join(sent))
 end = time.time() + a.hold
 while time.time() < end:
     if pos:
