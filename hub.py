@@ -44,6 +44,9 @@ SAVE_DELAY_S = 2.0
 LEASE_TTL_S = 60.0      # Hub-Sperre; wird alle LEASE_REFRESH_S erneuert, faellt nach einem Absturz von selbst weg
 LEASE_REFRESH_S = float(__import__("os").environ.get("PW_LEASE_REFRESH", "15"))   # Tests setzen kuerzere Zeit
 HOURS_PER_SECOND = 24.0 / 7200.0   # wie TimeOfDay im Spiel (DAY_SECONDS = 7200)
+VOTE_S = float(__import__("os").environ.get("PW_VOTE_S", "30"))   # T146: Countdown der Weltregie-Abstimmung (Tests setzen kuerzere Zeit)
+SEASON_NAMES = ["Fruehling", "Sommer", "Herbst", "Winter"]
+WEATHER_NAMES = {"clear": "klar", "overcast": "bedeckt", "rain": "Regen", "snow": "Schnee", "free": "frei (folgt der Zeit)"}
 COLORS = ["#e6194b", "#3cb44b", "#4363d8", "#f58231", "#911eb4", "#46f0f0", "#f032e6", "#bcf60c"]
 STATES = ("walk", "swim", "sit", "climb", "boat", "glide", "ride")
 
@@ -150,6 +153,7 @@ class HubWorld:
         self.pony_saved = time.monotonic()
         self.creature_acc = 0.0
         self.creature_last = time.monotonic()
+        self.vote = None         # T146: offene Weltregie-Abstimmung (hoechstens eine je Welt)
         self.pending = []        # T118: seit dem letzten Schreiben bestaetigte Modul-Operationen (fuer das erneute Anwenden nach einem Konflikt)
         self.save_failures = 0
         self.file_hash = None    # Hash von save.json beim letzten Lesen/Schreiben durch den Hub (T114)
@@ -410,6 +414,118 @@ class HubWorld:
     def game_time(self):
         total = self.day0 * 24.0 + self.hour0 + (time.monotonic() - self.clock_ref) * HOURS_PER_SECOND
         return {"day": int(total // 24), "hour": round(total % 24.0, 4)}
+
+    # --- Weltregie (T146): Zeit, Jahreszeit, Wetter nur mit Zustimmung aller Spieler ---
+    @staticmethod
+    def parse_world_request(msg):
+        what = msg.get("what")
+        if what in ("time", "season"):
+            day = int(num(msg.get("day"), 0, 1e6))
+            hour = num(msg.get("hour"), 0, 23.999)
+            req = {"what": what, "day": day, "hour": round(hour, 4)}
+            if what == "season":
+                i = int(num(msg.get("i"), 0, 3))
+                req["i"] = i
+                req["text"] = "die Jahreszeit auf %s setzen" % SEASON_NAMES[i]
+            else:
+                req["text"] = "die Zeit auf %02d:%02d setzen" % (int(hour), int((hour - int(hour)) * 60))
+            return req
+        if what == "weather":
+            kind = msg.get("kind")
+            if kind not in WEATHER_NAMES:
+                raise ValueError("Unbekanntes Wetter")
+            return {"what": "weather", "kind": kind, "text": "das Wetter auf %s setzen" % WEATHER_NAMES[kind]}
+        raise ValueError("Unbekannte Weltregie")
+
+    def vote_log(self, text):
+        sys.stderr.write("%s %s: WELTREGIE %s\n" % (time.strftime("%H:%M:%S"), self.name, text))
+        sys.stderr.flush()
+
+    def world_request(self, c, msg):
+        try:
+            req = self.parse_world_request(msg)
+        except (ValueError, KeyError, TypeError) as e:
+            c.send({"t": "world_result", "ok": False, "reason": str(e)})
+            return
+        with self.lock:
+            if self.vote is not None:
+                c.send({"t": "world_result", "ok": False, "reason": "Es laeuft schon eine Abstimmung"})
+                self.vote_log("%s beantragt %s: abgelehnt, es laeuft schon eine Abstimmung" % (c.name, req["text"]))
+                return
+            others = [o for o in self.clients.values() if o is not c]
+            if not others:   # allein verbunden: sofort, keine Rueckfrage an sich selbst
+                self.vote_log("%s setzt allein %s" % (c.name, req["text"]))
+                self.apply_world(c.name, req)
+                c.send({"t": "world_result", "ok": True, "text": req["text"]})
+                return
+            self.vote = {"vid": secrets.token_hex(4), "req": req, "by": c, "names": {o.id: o.name for o in others},
+                         "yes": set(), "deadline": time.monotonic() + VOTE_S}
+            v = self.vote
+            self.vote_log("%s beantragt %s; gefragt: %s" % (c.name, req["text"], ", ".join(o.name for o in others)))
+            c.send({"t": "world_wait", "vid": v["vid"], "text": req["text"], "secs": VOTE_S})
+            for o in others:
+                o.send({"t": "world_vote", "vid": v["vid"], "by": c.name, "text": req["text"], "secs": VOTE_S})
+
+    def world_answer(self, c, msg):
+        with self.lock:
+            v = self.vote
+            if v is None or msg.get("vid") != v["vid"] or c.id not in v["names"]:
+                return
+            if not msg.get("yes"):
+                self.vote_log("%s lehnt ab (%s)" % (c.name, v["req"]["text"]))
+                self.end_vote(False, "%s hat abgelehnt" % c.name)
+                return
+            v["yes"].add(c.id)
+            self.vote_log("%s stimmt zu (%s)" % (c.name, v["req"]["text"]))
+            self.check_vote()
+
+    def check_vote(self):
+        v = self.vote
+        if v is not None and set(v["names"]) <= v["yes"]:
+            self.end_vote(True, "")
+
+    def end_vote(self, ok, reason):
+        v, self.vote = self.vote, None
+        if v is None:
+            return
+        if ok:
+            self.vote_log("angenommen: %s (Antrag von %s)" % (v["req"]["text"], v["by"].name))
+            self.apply_world(v["by"].name, v["req"])
+        else:
+            self.vote_log("abgelehnt: %s (%s)" % (v["req"]["text"], reason))
+        self.broadcast({"t": "world_result", "vid": v["vid"], "ok": ok, "reason": reason, "text": v["req"]["text"], "by": v["by"].name})
+
+    def vote_tick(self):
+        v = self.vote
+        if v is None:
+            return
+        if time.monotonic() >= v["deadline"]:
+            silent = [n for i, n in v["names"].items() if i not in v["yes"]]
+            self.end_vote(False, "keine Antwort von %s" % ", ".join(silent))
+
+    def vote_drop(self, c):
+        """Ein Spieler geht: Antragsteller weg -> Antrag verfaellt; sonst zaehlt er nicht mehr mit."""
+        v = self.vote
+        if v is None:
+            return
+        if v["by"] is c:
+            self.vote = None
+            self.vote_log("Antragsteller %s ging, Antrag verfaellt" % c.name)
+            self.broadcast({"t": "world_result", "vid": v["vid"], "ok": False, "reason": "Antragsteller ging", "text": v["req"]["text"], "by": c.name})
+            return
+        v["names"].pop(c.id, None)
+        v["yes"].discard(c.id)
+        if not v["names"]:
+            self.end_vote(False, "alle anderen Spieler gingen")
+        else:
+            self.check_vote()
+
+    def apply_world(self, who, req):
+        if req["what"] in ("time", "season"):
+            self.day0, self.hour0, self.clock_ref = req["day"], req["hour"], time.monotonic()
+            self.broadcast({"t": "time", **self.game_time()})
+            self.schedule_save()
+        self.broadcast({"t": "world_set", "what": req["what"], "kind": req.get("kind"), "i": req.get("i"), "by": who, "text": req["text"]})
 
     # --- Module ---
     def pieces(self):
@@ -772,6 +888,7 @@ class Handler(socketserver.StreamRequestHandler):
         with w.lock:
             if w.clients.pop(c.id, None) is None:
                 return
+            w.vote_drop(c)
             if w.ponies is not None:   # T134: ein Reiter, der geht, gibt das Pony frei (es bleibt stehen)
                 freed = w.ponies.release_rider(c.id)
                 if freed is not None:
@@ -814,6 +931,10 @@ class Handler(socketserver.StreamRequestHandler):
                 return
             with w.lock:
                 w.broadcast({"t": "chat", "id": c.id, "name": c.name, "text": text, "time": int(time.time())})
+        elif t == "world_request":
+            w.world_request(c, msg)
+        elif t == "world_answer":
+            w.world_answer(c, msg)
         elif t == "module":
             self.module(c, msg)
         elif t == "creature_init":
@@ -962,6 +1083,7 @@ def ticker(hub):
                     w.stat_tick()
                     w.creatures_tick()
                     w.ponies_tick()
+                    w.vote_tick()
                     if time.monotonic() - last_time >= TIME_TICK_S and w.clients:
                         w.broadcast({"t": "time", **w.game_time()})
             if time.monotonic() - last_time >= TIME_TICK_S:
