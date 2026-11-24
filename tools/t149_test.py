@@ -148,6 +148,88 @@ try:
     b.sh = "ja"
     time.sleep(0.4)
     check("sh nicht boolesch: kein Schild (kein 'hebt' fuer Ben)", "Ben hebt" not in (D / "hub.log").read_text(), "")
+
+    # ===== T149-Nachtrag: zwei Clients, dieselbe Kreatur (Revier 0), beide im Kegel =====
+    for q in (a, b):
+        q.sh, q.off = False, 0.0
+    a.x, a.z = 3000.0, 3000.0
+    b.x, b.z = 3000.0, 3000.0
+    time.sleep(2.0)
+    a.x, a.z = 100.0, 120.0
+    b.x, b.z = 100.0, 125.0
+    time.sleep(1.5)
+
+    def drain():
+        for q in (a, b):
+            while q.c.of("cdamage", timeout=0.15) is not None:
+                pass
+
+    def duel(front, back, secs, front_dist=1.2, back_dist=2.2, back_off=0.0, front_off=0.0):
+        """front steht vor der Kreatur (naechster Spieler = Ziel), back dahinter in derselben Linie; beide blicken zur Kreatur. Gibt {name: cdamage}."""
+        n = {front: 0, back: 0}
+        t0 = time.time()
+        while time.time() - t0 < secs:
+            e = e0()
+            for q, dd, off in ((front, front_dist, front_off), (back, back_dist, back_off)):
+                q.x, q.z = e[1] + dd, e[2]
+                q.yaw = math.atan2(dd, 0.0) + math.radians(off)
+            for q in (front, back):
+                while q.c.of("cdamage", timeout=0.05) is not None:
+                    n[q] += 1
+        return n
+
+    def logtxt():
+        return (D / "hub.log").read_text()
+
+    def count(txt, s_):
+        return txt.count(s_)
+
+    # N1: B vorn ohne Schild, A dahinter mit Schild, beide im Kegel: B nimmt Schaden, A nichts (A schuetzt B nicht)
+    a.sh, b.sh = True, False
+    time.sleep(0.4)
+    drain()
+    l0 = logtxt()
+    r1 = duel(b, a, 8.0)
+    l1 = logtxt()
+    print("METRIC N1 Ben(vorn, ohne) %d  Anna(hinten, Schild) %d" % (r1[b], r1[a]))
+    check("N1 B steht im Kegel ohne Schild, A blockt hinter ihm: B verliert (>= 1)", r1[b] >= 1, "Ben %d cdamage (Herzen %d von 3)" % (r1[b], max(3 - r1[b], 0)))
+    check("N1 ... und A verliert nichts", r1[a] == 0, "Anna %d cdamage (Herzen 3 von 3)" % r1[a])
+    check("N4 Anna blockt, B nimmt weiter vollen Schaden: Schild macht die Kreatur nicht unverwundbar", count(l1, "SCHADEN Ben") - count(l0, "SCHADEN Ben") == r1[b] and r1[b] >= 1, "%d Ben-Schaeden im Log" % (count(l1, "SCHADEN Ben") - count(l0, "SCHADEN Ben")))
+
+    # N2: A vorn mit Schild, B dahinter ohne: Ziel ist A, geblockt -> A 0; B (nicht Ziel) 0, aber Schild nur fuer A (Log nennt nur Anna als Blockende)
+    drain()
+    l0 = logtxt()
+    r2 = duel(a, b, 8.0)
+    l2 = logtxt()
+    blocks_a = count(l2, "SCHILD Anna blockt") - count(l0, "SCHILD Anna blockt")
+    dmg_a = count(l2, "SCHADEN Anna") - count(l0, "SCHADEN Anna")
+    print("METRIC N2 Anna(vorn, Schild) %d  Ben(hinten) %d  blocks %d  schaden_im_log_Anna %d" % (r2[a], r2[b], blocks_a, dmg_a))
+    check("N2 A blockt im Kegel: 0 Schaden fuer A", r2[a] == 0, "Anna %d cdamage (Herzen 3 von 3)" % r2[a])
+    check("N2 Hub-Log: Block-Zeilen fuer A (>= 2), KEINE Schadensmeldung fuer A", blocks_a >= 2 and dmg_a == 0, "%d Blocks, %d Schadenszeilen Anna" % (blocks_a, dmg_a))
+
+    # N3 Gegenprobe: A vorn, Schild AB, gleiche Lage -> A verliert (also war es das Schild, nicht die Lage)
+    a.sh = False
+    time.sleep(0.4)
+    drain()
+    r3 = duel(a, b, 8.0)
+    check("N2 Gegenprobe gleiche Lage ohne Schild: A verliert (>= 1)", r3[a] >= 1, "Anna %d cdamage (Herzen %d von 3)" % (r3[a], max(3 - r3[a], 0)))
+
+    # N3: A mit Schild AUSSERHALB des Kegels (60 Grad versetzt, im Schlagbereich): er verliert trotz Schild
+    a.sh = True
+    time.sleep(0.4)
+    drain()
+    r4 = duel(a, b, 8.0, front_off=60.0)
+    check("N3 A mit Schild ausserhalb des Kegels (60 Grad): verliert trotzdem (>= 1)", r4[a] >= 1, "Anna %d cdamage" % r4[a])
+    # N3 Gegenprobe: A weit ausserhalb der Schlagreichweite (6 m): verliert nichts - mit UND ohne Schild, also nicht wegen des Schilds
+    drain()
+    far_with = duel(a, b, 6.0, front_dist=6.5, back_dist=7.5)
+    a.sh = False
+    time.sleep(0.4)
+    drain()
+    far_without = duel(a, b, 6.0, front_dist=6.5, back_dist=7.5)
+    check("N3 A ausserhalb der Reichweite (6,5 m) verliert nichts - mit Schild %d, ohne Schild %d: es liegt an der Entfernung, nicht am Schild" % (far_with[a], far_without[a]), far_with[a] == 0 and far_without[a] == 0, "")
+    lt = logtxt()
+    check("Hub-Log: Anna hat Schildzustaende gemeldet (hebt/senkt), Ben nie", "Anna hebt das Schild" in lt and "Anna senkt das Schild" in lt and "Ben hebt" not in lt, "")
 finally:
     hub.terminate()
     hub.wait(10)

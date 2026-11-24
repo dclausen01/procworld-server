@@ -643,6 +643,7 @@ class HubWorld:
             tgt = self.clients.get(pid)
             if kind == "cdamage" and tgt is not None:
                 tgt.send({"t": "cdamage", "i": i})
+                self.vote_log("SCHADEN %s von Kreatur %d" % (tgt.name, i))   # T149-Nachtrag: Schadensmeldungen sind im Log belegbar
             elif kind == "cblock" and tgt is not None:
                 self.vote_log("SCHILD %s blockt Kreatur %d (kein Schaden)" % (tgt.name, i))
         if entries:
