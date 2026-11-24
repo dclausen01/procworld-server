@@ -45,7 +45,7 @@ LEASE_TTL_S = 60.0      # Hub-Sperre; wird alle LEASE_REFRESH_S erneuert, faellt
 LEASE_REFRESH_S = float(__import__("os").environ.get("PW_LEASE_REFRESH", "15"))   # Tests setzen kuerzere Zeit
 HOURS_PER_SECOND = 24.0 / 7200.0   # wie TimeOfDay im Spiel (DAY_SECONDS = 7200)
 COLORS = ["#e6194b", "#3cb44b", "#4363d8", "#f58231", "#911eb4", "#46f0f0", "#f032e6", "#bcf60c"]
-STATES = ("walk", "swim", "sit", "climb", "boat", "glide")
+STATES = ("walk", "swim", "sit", "climb", "boat", "glide", "ride")
 
 
 def load_modules(path):
