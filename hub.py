@@ -636,13 +636,15 @@ class HubWorld:
         if self.creatures is None or dt < CREATURE_TICK_S:
             return
         self.creature_last = now
-        players = [{"id": c.id, "x": c.pos["x"], "z": c.pos["z"]} for c in self.clients.values() if c.pos is not None]
+        players = [{"id": c.id, "x": c.pos["x"], "z": c.pos["z"], "yaw": c.pos.get("yaw", 0.0), "sh": c.pos.get("sh", False)} for c in self.clients.values() if c.pos is not None]
         lights = [(c.pos["x"], c.pos["z"], c.pos.get("lr", 0.0)) for c in self.clients.values() if c.pos is not None and c.pos.get("lr", 0.0) > 0.0]
         entries, events = self.creatures.tick(dt, players, self.is_night(), lights)
         for kind, i, pid in events:
             tgt = self.clients.get(pid)
             if kind == "cdamage" and tgt is not None:
                 tgt.send({"t": "cdamage", "i": i})
+            elif kind == "cblock" and tgt is not None:
+                self.vote_log("SCHILD %s blockt Kreatur %d (kein Schaden)" % (tgt.name, i))
         if entries:
             for c in list(self.clients.values()):
                 if c.pos is None:
@@ -920,6 +922,10 @@ class Handler(socketserver.StreamRequestHandler):
             c.pos_t = now
             lr = msg.get("lr", 0.0)   # T133: Lichtradius der Handfackel (m), 0 = keine
             pos["lr"] = float(lr) if isinstance(lr, (int, float)) and not isinstance(lr, bool) and 0.0 <= lr <= 12.0 else 0.0
+            sh = msg.get("sh") is True   # T149: Schild oben (nur der Zustand; die Entscheidung trifft der Hub)
+            pos["sh"] = sh
+            if c.pos is None or c.pos.get("sh", False) != sh:
+                w.vote_log("SCHILD %s %s" % (c.name, "hebt das Schild" if sh else "senkt das Schild"))
             c.pos = pos
             c.pos_sent = False
         elif t == "chat":

@@ -69,6 +69,23 @@ class Creature:
         return True
 
 
+SHIELD_HALF_DEG = 15.0   # T149: Schild blockt nur den Kegel von vorn (halber Winkel)
+
+
+def shield_blocks(target, cx, cz):
+    """T149: True, wenn der Spieler das Schild oben hat und die Kreatur (cx, cz) im Kegel vor ihm steht."""
+    if not target.get("sh"):
+        return False
+    dx, dz = cx - target["x"], cz - target["z"]
+    d = math.hypot(dx, dz)
+    if d < 1e-6:
+        return True
+    yaw = target.get("yaw", 0.0)
+    fx, fz = -math.sin(yaw), -math.cos(yaw)   # Godot: Blick = -Z, um yaw gedreht
+    cosang = (dx * fx + dz * fz) / d
+    return cosang >= math.cos(math.radians(SHIELD_HALF_DEG))
+
+
 def in_light(x, z, lights):
     return any(_dist(x, z, lx, lz) < r for lx, lz, r in lights)
 
@@ -176,7 +193,10 @@ class CreatureSim:
             c.yaw = math.atan2(target["z"] - c.z, target["x"] - c.x)
             if c.at >= WINDUP_S:
                 if _dist(target["x"], target["z"], c.x, c.z) <= ATTACK_R * STRIKE_REACH and not in_light(target["x"], target["z"], lights):
-                    events.append(("cdamage", c.i, target["id"]))   # der getroffene Client zieht das Herz ab (Licht und Lebenspunkte kennt nur er)
+                    if shield_blocks(target, c.x, c.z):
+                        events.append(("cblock", c.i, target["id"]))   # T149: geblockt, kein Schaden
+                    else:
+                        events.append(("cdamage", c.i, target["id"]))   # der getroffene Client zieht das Herz ab (Licht und Lebenspunkte kennt nur er)
                 c.atk, c.at, c.cd = "strike", 0.0, ATTACK_CD
         elif c.atk == "strike":
             if c.at >= STRIKE_S:
