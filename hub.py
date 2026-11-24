@@ -43,7 +43,7 @@ TIME_TICK_S = 1.0
 SAVE_DELAY_S = 2.0
 LEASE_TTL_S = 60.0      # Hub-Sperre; wird alle LEASE_REFRESH_S erneuert, faellt nach einem Absturz von selbst weg
 LEASE_REFRESH_S = float(__import__("os").environ.get("PW_LEASE_REFRESH", "15"))   # Tests setzen kuerzere Zeit
-HOURS_PER_SECOND = 24.0 / 7200.0   # wie TimeOfDay im Spiel (DAY_SECONDS = 7200)
+HOURS_PER_SECOND = 24.0 / 3600.0   # wie TimeOfDay im Spiel (DAY_SECONDS = 3600, T147)
 VOTE_S = float(__import__("os").environ.get("PW_VOTE_S", "30"))   # T146: Countdown der Weltregie-Abstimmung (Tests setzen kuerzere Zeit)
 SEASON_NAMES = ["Fruehling", "Sommer", "Herbst", "Winter"]
 WEATHER_NAMES = {"clear": "klar", "overcast": "bedeckt", "rain": "Regen", "snow": "Schnee", "free": "frei (folgt der Zeit)"}

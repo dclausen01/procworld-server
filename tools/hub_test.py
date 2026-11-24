@@ -226,7 +226,7 @@ def main():
     tb = b.of("time")
     check("time kommt an alle", ta and tb, "")
     if ta and tb:
-        dt = abs((ta["day"] * 24 + ta["hour"]) - (tb["day"] * 24 + tb["hour"])) * 7200.0 / 24.0
+        dt = abs((ta["day"] * 24 + ta["hour"]) - (tb["day"] * 24 + tb["hour"])) * 3600.0 / 24.0
         metrics["zeit_abweichung_s"] = dt
         check("Spielzeit-Abweichung < 1 s", dt < 1.0, "%.3f s Spielzeit" % dt)
     a.drain("time")
