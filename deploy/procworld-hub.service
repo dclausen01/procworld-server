@@ -4,9 +4,11 @@ After=network-online.target tailscaled.service
 Wants=network-online.target
 
 [Service]
+# Vorlage: @INSTALL_DIR@ durch den Ordner dieses Repos ersetzen (siehe README.md, Abschnitt Start mit systemd).
+# Optional: User=<dienstbenutzer> (braucht Schreibrecht auf data/ und Lesen von .env)
 Type=simple
-WorkingDirectory=/root/Projekte/procworld-server
-ExecStart=/usr/bin/python3 /root/Projekte/procworld-server/hub.py
+WorkingDirectory=@INSTALL_DIR@
+ExecStart=/usr/bin/python3 @INSTALL_DIR@/hub.py
 # Log nach /var/log/procworld-hub.log (Datei wird angehaengt)
 StandardOutput=append:/var/log/procworld-hub.log
 StandardError=append:/var/log/procworld-hub.log
@@ -15,8 +17,9 @@ RestartSec=3
 # Gebunden wird an PW_BIND aus .env (Tailscale-IP), nie 0.0.0.0
 NoNewPrivileges=true
 ProtectSystem=full
+# Liegt der Ordner unter /home: ProtectHome=false setzen
 ProtectHome=read-only
-ReadWritePaths=/root/Projekte/procworld-server/data
+ReadWritePaths=@INSTALL_DIR@/data
 PrivateTmp=true
 
 [Install]

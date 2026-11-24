@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Hub-Abnahme (T109). Ohne Argument: startet einen eigenen Hub auf 127.0.0.1:18766 mit Wegwerf-Daten (Welt testwelt, Passwort test).
-# Mit HUB=host:port (laufender Dienst): HUB=100.73.221.90:8766 tools/hub_test.sh  -- schreibt dann in dessen testwelt.
+# Mit HUB=host:port (laufender Dienst): HUB=<tailscale-ip>:8766 tools/hub_test.sh  -- schreibt dann in dessen testwelt.
 set -u
 cd "$(dirname "$0")/.."
 if [ -n "${HUB:-}" ]; then
