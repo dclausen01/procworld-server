@@ -19,6 +19,16 @@ MAX_DMG = 2
 GRID_N = 19              # 19 x 19 Zellen a 2 m: +-19 m um die Heimat
 GRID_CELL = 2.0
 MAX_CREATURES = 64
+# T150: Steinlaeufer (kind "runner"); gleiche Zahlen wie scripts/creatures.gd
+R_HP = 10
+R_SPEED_DAY, R_SPEED_NIGHT = 1.5, 3.0
+R_SIGHT_DAY, R_SIGHT_NIGHT = 10.0, 22.0
+R_REVIER = 25.0
+R_WINDUP_S, R_JUMP_S, R_JUMP_DIST, R_JUMP_FROM = 0.4, 0.5, 3.5, 4.0
+R_HIT_R = 1.6
+R_RECOVER_S, R_CD = 1.2, 1.0
+R_DODGE = 0.4
+R_LOSE_S = 8.0
 
 
 def _dist(ax, az, bx, bz):
@@ -32,19 +42,34 @@ class Creature:
         self.x, self.z = float(d["x"]), float(d["z"])
         self.yaw = float(d.get("yaw", 0.0))
         grid = d.get("grid")
-        self.grid = grid if isinstance(grid, str) and len(grid) == GRID_N * GRID_N and set(grid) <= {"0", "1"} else None
+        self.runner = d.get("kind") == "runner"
+        self.grid = grid if isinstance(grid, str) and len(grid) == GRID_N * GRID_N and set(grid) <= {"0", "1", "2"} else None
+        self.flat_t = 0.0
+        self.lx = self.lz = self.jx = self.jz = 0.0
         self.state = "rest"      # rest | patrol | chase | stun | dead
         self.atk = ""            # "" | windup | strike | recover
         self.t = 2.0
         self.cd = 0.0
         self.at = 0.0
-        self.hp = HP
+        self.hp = R_HP if self.runner else HP
         self.respawn = 0.0
         self.active = False
         self.rng = random.Random(seed * 1000003 + i)
 
     def entry(self):
-        return [self.i, round(self.x, 2), round(self.z, 2), round(self.yaw, 3), self.state, self.atk, self.hp]
+        e = [self.i, round(self.x, 2), round(self.z, 2), round(self.yaw, 3), self.state, self.atk, self.hp]
+        if self.runner and self.atk in ("jump", "recover"):
+            e += [round(self.lx, 2), round(self.lz, 2), round(self.jx, 2), round(self.jz, 2)]   # T150: Landepunkt und Startpunkt des Sprungs
+        return e
+
+    def cell(self, x, z):
+        if self.grid is None:
+            return "1"
+        cx = int((x - self.hx) / GRID_CELL + GRID_N / 2.0)
+        cz = int((z - self.hz) / GRID_CELL + GRID_N / 2.0)
+        if not (0 <= cx < GRID_N and 0 <= cz < GRID_N):
+            return "0"
+        return self.grid[cz * GRID_N + cx]
 
     def walkable(self, x, z):
         if self.grid is None:
@@ -53,14 +78,15 @@ class Creature:
         cz = int((z - self.hz) / GRID_CELL + GRID_N / 2.0)
         if not (0 <= cx < GRID_N and 0 <= cz < GRID_N):
             return False
-        return self.grid[cz * GRID_N + cx] == "1"
+        return self.grid[cz * GRID_N + cx] in ("1", "2")
 
     def walk(self, ang, dist, lights):
         nx, nz = self.x + math.cos(ang) * dist, self.z + math.sin(ang) * dist
         offx, offz = nx - self.hx, nz - self.hz
         r = math.hypot(offx, offz)
-        if r > REVIER_R:   # am Rand des Reviers entlang gleiten
-            nx, nz = self.hx + offx / r * REVIER_R, self.hz + offz / r * REVIER_R
+        rr = R_REVIER if self.runner else REVIER_R
+        if r > rr:   # am Rand des Reviers entlang gleiten
+            nx, nz = self.hx + offx / r * rr, self.hz + offz / r * rr
         if not self.walkable(nx, nz):
             return False
         if in_light(nx, nz, lights) and not in_light(self.x, self.z, lights):
@@ -121,8 +147,8 @@ class CreatureSim:
             if c.state == "dead":
                 c.respawn -= dt   # die Uhr laeuft auch ohne Spieler weiter
                 if c.respawn <= 0.0:
-                    c.x, c.z = c.hx + 5.0, c.hz
-                    c.hp, c.state, c.atk, c.t, c.cd = HP, "rest", "", 2.0, 1.0
+                    c.x, c.z = c.hx + (0.0 if c.runner else 5.0), c.hz
+                    c.hp, c.state, c.atk, c.t, c.cd = (R_HP if c.runner else HP), "rest", "", 2.0, 1.0
                     c.active = False
                 continue
             near = [p for p in players if _dist(p["x"], p["z"], c.hx, c.hz) <= ACTIVE_R]
@@ -154,6 +180,9 @@ class CreatureSim:
             c.t -= dt
             if c.t <= 0.0:
                 c.state, c.t = "rest", 1.0
+            return
+        if c.runner:
+            self._runner(c, dt, target, dist, night, lights, events)
             return
         if c.atk:
             self._attack(c, dt, target, lights, events)
@@ -187,6 +216,80 @@ class CreatureSim:
             if not c.walk(c.yaw, (SPEED_NIGHT if night else SPEED_DAY) * dt, lights):
                 c.yaw += 1.9
 
+    def _runner(self, c, dt, target, dist, night, lights, events):
+        """T150: Steinlaeufer. Verfolgen -> Ducken -> Sprung (feste Strecke) -> Erholung. Auf ebenem Grund (Zelle "1") verliert er den Spieler nach R_LOSE_S."""
+        if c.atk == "windup":
+            c.at += dt
+            c.yaw = math.atan2(target["z"] - c.z, target["x"] - c.x)
+            if c.at >= R_WINDUP_S:
+                reach = min(dist, R_JUMP_DIST)
+                c.jx, c.jz = c.x, c.z
+                c.lx, c.lz = c.x + math.cos(c.yaw) * reach, c.z + math.sin(c.yaw) * reach
+                c.atk, c.at = "jump", 0.0
+            return
+        if c.atk == "jump":
+            c.at += dt
+            t = min(c.at / R_JUMP_S, 1.0)
+            c.x, c.z = c.jx + (c.lx - c.jx) * t, c.jz + (c.lz - c.jz) * t
+            if c.at >= R_JUMP_S:
+                if _dist(target["x"], target["z"], c.lx, c.lz) <= R_HIT_R and not in_light(target["x"], target["z"], lights):
+                    if shield_blocks(target, c.lx, c.lz):
+                        events.append(("cblock", c.i, target["id"]))
+                    else:
+                        events.append(("cdamage", c.i, target["id"]))
+                c.atk, c.at, c.cd = "recover", 0.0, R_CD
+            return
+        if c.atk == "recover":
+            c.at += dt
+            if c.at >= R_RECOVER_S:
+                c.atk, c.at = "", 0.0
+            return
+        if c.state == "return":
+            dh = _dist(c.hx, c.hz, c.x, c.z)
+            if dh < 3.0:
+                c.state, c.t, c.flat_t = "rest", 2.0, 0.0
+            else:
+                c.walk(math.atan2(c.hz - c.z, c.hx - c.x), (R_SPEED_NIGHT if night else R_SPEED_DAY) * dt, lights)
+            return
+        sight = R_SIGHT_NIGHT if night else R_SIGHT_DAY
+        chasing = c.state == "chase"
+        if dist < sight or (chasing and dist < LOSE):
+            c.state = "chase"
+            ang = math.atan2(target["z"] - c.z, target["x"] - c.x)
+            c.yaw = ang
+            if c.cell(c.x, c.z) == "1":
+                c.flat_t += dt
+                if c.flat_t >= R_LOSE_S:
+                    c.state, c.flat_t = "return", 0.0
+                    return
+            else:
+                c.flat_t = 0.0
+            if dist <= R_JUMP_FROM:
+                if c.cd <= 0.0 and not in_light(target["x"], target["z"], lights):
+                    c.atk, c.at = "windup", 0.0
+                return
+            spd = R_SPEED_NIGHT if night else R_SPEED_DAY
+            for off in (0.0, 0.7, -0.7, 1.4, -1.4):
+                if c.walk(ang + off, spd * dt, lights):
+                    break
+            return
+        if chasing:
+            c.state, c.t = "rest", 1.5
+        c.flat_t = 0.0
+        c.t -= dt
+        if c.t <= 0.0:
+            if c.state == "patrol":
+                c.state = "rest"
+                c.t = (1.0 + c.rng.random() * 2.0) if night else (6.0 + c.rng.random() * 6.0)
+            else:
+                c.state = "patrol"
+                c.t = 2.0 + c.rng.random() * 3.0
+                offx, offz = c.x - c.hx, c.z - c.hz
+                c.yaw = math.atan2(-offz, -offx) if math.hypot(offx, offz) > R_REVIER * 0.8 else c.rng.random() * math.tau
+        if c.state == "patrol":
+            if not c.walk(c.yaw, (SPEED_NIGHT if night else SPEED_DAY) * dt, lights):
+                c.yaw += 1.9
+
     def _attack(self, c, dt, target, lights, events):
         c.at += dt
         if c.atk == "windup":
@@ -216,6 +319,8 @@ class CreatureSim:
             return {"ok": False, "reason": "schon erledigt"}
         if px is None or _dist(px, pz, c.x, c.z) > REACH_HIT:
             return {"ok": False, "reason": "zu weit weg (%.1f m, hoechstens %.1f)" % (_dist(px, pz, c.x, c.z) if px is not None else -1, REACH_HIT)}
+        if c.runner and c.atk != "recover" and c.state != "stun" and c.rng.random() < R_DODGE:
+            return {"ok": True, "hp": c.hp, "killed": False, "dodged": True, "x": c.x, "z": c.z}   # T150: ausgewichen
         c.hp -= dmg
         if c.hp <= 0:
             c.hp, c.state, c.atk, c.respawn = 0, "dead", "", RESPAWN_S

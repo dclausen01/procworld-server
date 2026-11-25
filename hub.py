@@ -981,7 +981,7 @@ class Handler(socketserver.StreamRequestHandler):
             if not res["ok"]:
                 c.send({"t": "chit", "ok": False, "i": msg.get("i"), "reason": res["reason"]})
                 return
-            out = {"t": "chit", "ok": True, "i": msg["i"], "hp": res["hp"], "killed": res["killed"], "by_id": c.id, "x": round(res["x"], 2), "z": round(res["z"], 2)}
+            out = {"t": "chit", "ok": True, "i": msg["i"], "hp": res["hp"], "killed": res["killed"], "dodged": bool(res.get("dodged", False)), "by_id": c.id, "x": round(res["x"], 2), "z": round(res["z"], 2)}
             w.send_near(res["x"], res["z"], out)
 
     # --- Ponys (T134) ---
