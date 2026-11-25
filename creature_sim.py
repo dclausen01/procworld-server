@@ -29,6 +29,19 @@ R_HIT_R = 1.6
 R_RECOVER_S, R_CD = 1.2, 1.0
 R_DODGE = 0.4
 R_LOSE_S = 8.0
+# T151: Ruinenwaechter (kind "guard"), zwei je Ruine mit Fundstueck (ausser Tutorial); gleiche Zahlen wie scripts/creatures.gd
+G_HP = 14
+G_SPEED = 1.2
+G_AGGRO_R = 40.0         # Umkreis um die Ruine (Mitte gx/gz), in dem er verfolgt
+G_LEAVE_S = 20.0         # so lange alle Spieler ausserhalb -> zurueck und reglos
+G_HIT_R = 3.0            # Kegel: Reichweite
+G_CONE_DEG = 45.0        # Kegel: halber Winkel
+G_DAMAGE = 2
+G_PERIOD = 2.5           # Takt je Waechter (Beginn zu Beginn)
+G_WINDUP_S = 0.9
+EPS = 1e-6               # Rundung beim Aufsummieren von dt (9 x 0,1 < 0,9)
+G_GAP = 1.2              # zwei Waechter derselben Ruine beginnen ihre Schlaege mindestens so weit auseinander
+GRID_NG = 41             # Waechter: 41 x 41 Zellen a 2 m (+-41 m), damit der 40-m-Umkreis begehbar ist
 
 
 def _dist(ax, az, bx, bz):
@@ -43,18 +56,28 @@ class Creature:
         self.yaw = float(d.get("yaw", 0.0))
         grid = d.get("grid")
         self.runner = d.get("kind") == "runner"
-        self.grid = grid if isinstance(grid, str) and len(grid) == GRID_N * GRID_N and set(grid) <= {"0", "1", "2"} else None
+        self.guard = d.get("kind") == "guard"
+        self.gn = GRID_NG if self.guard else GRID_N
+        self.grid = grid if isinstance(grid, str) and len(grid) == self.gn * self.gn and set(grid) <= {"0", "1", "2"} else None
+        self.site = str(d.get("site", "")) if self.guard else ""
+        self.gx, self.gz = float(d.get("gx", self.hx)), float(d.get("gz", self.hz))
         self.flat_t = 0.0
+        self.due = 0.0           # T151: vorgesehener Zeitpunkt des naechsten Schlags (Simulationsuhr)
         self.lx = self.lz = self.jx = self.jz = 0.0
         self.state = "rest"      # rest | patrol | chase | stun | dead
         self.atk = ""            # "" | windup | strike | recover
         self.t = 2.0
         self.cd = 0.0
         self.at = 0.0
-        self.hp = R_HP if self.runner else HP
+        self.hp = self.max_hp()
+        if self.guard:
+            self.state = "idle" if d.get("awake") else "dormant"
         self.respawn = 0.0
         self.active = False
         self.rng = random.Random(seed * 1000003 + i)
+
+    def max_hp(self):
+        return R_HP if self.runner else (G_HP if self.guard else HP)
 
     def entry(self):
         e = [self.i, round(self.x, 2), round(self.z, 2), round(self.yaw, 3), self.state, self.atk, self.hp]
@@ -65,32 +88,32 @@ class Creature:
     def cell(self, x, z):
         if self.grid is None:
             return "1"
-        cx = int((x - self.hx) / GRID_CELL + GRID_N / 2.0)
-        cz = int((z - self.hz) / GRID_CELL + GRID_N / 2.0)
-        if not (0 <= cx < GRID_N and 0 <= cz < GRID_N):
+        cx = int((x - self.hx) / GRID_CELL + self.gn / 2.0)
+        cz = int((z - self.hz) / GRID_CELL + self.gn / 2.0)
+        if not (0 <= cx < self.gn and 0 <= cz < self.gn):
             return "0"
-        return self.grid[cz * GRID_N + cx]
+        return self.grid[cz * self.gn + cx]
 
     def walkable(self, x, z):
         if self.grid is None:
             return True
-        cx = int((x - self.hx) / GRID_CELL + GRID_N / 2.0)
-        cz = int((z - self.hz) / GRID_CELL + GRID_N / 2.0)
-        if not (0 <= cx < GRID_N and 0 <= cz < GRID_N):
+        cx = int((x - self.hx) / GRID_CELL + self.gn / 2.0)
+        cz = int((z - self.hz) / GRID_CELL + self.gn / 2.0)
+        if not (0 <= cx < self.gn and 0 <= cz < self.gn):
             return False
-        return self.grid[cz * GRID_N + cx] in ("1", "2")
+        return self.grid[cz * self.gn + cx] in ("1", "2")
 
     def walk(self, ang, dist, lights):
         nx, nz = self.x + math.cos(ang) * dist, self.z + math.sin(ang) * dist
         offx, offz = nx - self.hx, nz - self.hz
         r = math.hypot(offx, offz)
-        rr = R_REVIER if self.runner else REVIER_R
+        rr = R_REVIER if self.runner else (G_AGGRO_R if self.guard else REVIER_R)
         if r > rr:   # am Rand des Reviers entlang gleiten
             nx, nz = self.hx + offx / r * rr, self.hz + offz / r * rr
         if not self.walkable(nx, nz):
             return False
-        if in_light(nx, nz, lights) and not in_light(self.x, self.z, lights):
-            return False
+        if not self.guard and in_light(nx, nz, lights) and not in_light(self.x, self.z, lights):
+            return False   # T151: Waechter meiden kein Licht
         self.x, self.z, self.yaw = nx, nz, ang
         return True
 
@@ -112,6 +135,17 @@ def shield_blocks(target, cx, cz):
     return cosang >= math.cos(math.radians(SHIELD_HALF_DEG))
 
 
+def guard_cone(c, x, z):
+    """T151: steht (x, z) im Schlagkegel des Waechters c (Reichweite G_HIT_R, halber Winkel G_CONE_DEG um seine Blickrichtung)?"""
+    dx, dz = x - c.x, z - c.z
+    d = math.hypot(dx, dz)
+    if d > G_HIT_R:
+        return False
+    if d < 1e-6:
+        return True
+    return (dx * math.cos(c.yaw) + dz * math.sin(c.yaw)) / d >= math.cos(math.radians(G_CONE_DEG))
+
+
 def in_light(x, z, lights):
     return any(_dist(x, z, lx, lz) < r for lx, lz, r in lights)
 
@@ -120,6 +154,39 @@ class CreatureSim:
     def __init__(self, entries, seed=0):
         self.list = [Creature(i, d, seed) for i, d in enumerate(entries[:MAX_CREATURES])]
         self.seq = 0
+        self.clock = 0.0
+        self.groups = {}   # T151: site -> {awake, aggro, away, next_atk}
+        for c in self.list:
+            if c.guard:
+                g = self.groups.setdefault(c.site, {"awake": False, "aggro": False, "away": 0.0, "next_atk": 0.0, "gx": c.gx, "gz": c.gz})
+                g["awake"] = g["awake"] or c.state != "dormant"
+        for c in self.list:   # eine Gruppe ist wach, wenn einer wach gemeldet wurde
+            if c.guard and self.groups[c.site]["awake"] and c.state == "dormant":
+                c.state = "idle"
+
+    def wake(self, site):
+        """T151: Fundstueck an dieser Ruine genommen: die Waechter erwachen (reglos, bis ein Spieler im Umkreis ist). True, wenn es die Gruppe gibt."""
+        g = self.groups.get(str(site))
+        if g is None:
+            return False
+        g["awake"] = True
+        for c in self.list:
+            if c.guard and c.site == str(site) and c.state == "dormant":
+                c.state = "idle"
+        return True
+
+    def _groups_tick(self, dt, players):
+        """T151: geteilter Aggro-Zustand je Ruine. Spieler im Umkreis -> Aggro; alle G_LEAVE_S draussen -> Aggro aus."""
+        for g in self.groups.values():
+            if not g["awake"]:
+                continue
+            inside = [p for p in players if _dist(p["x"], p["z"], g["gx"], g["gz"]) <= G_AGGRO_R]
+            if inside:
+                g["aggro"], g["away"] = True, 0.0
+            elif g["aggro"]:
+                g["away"] += dt
+                if g["away"] >= G_LEAVE_S:
+                    g["aggro"], g["away"] = False, 0.0
 
     @staticmethod
     def parse(entries):
@@ -143,17 +210,25 @@ class CreatureSim:
         events = []
         out = []
         sight = SIGHT_NIGHT if night else SIGHT_DAY
+        self.clock += dt
+        self._groups_tick(dt, players)
         for c in self.list:
             if c.state == "dead":
                 c.respawn -= dt   # die Uhr laeuft auch ohne Spieler weiter
                 if c.respawn <= 0.0:
-                    c.x, c.z = c.hx + (0.0 if c.runner else 5.0), c.hz
-                    c.hp, c.state, c.atk, c.t, c.cd = (R_HP if c.runner else HP), "rest", "", 2.0, 1.0
+                    c.x, c.z = c.hx + (0.0 if (c.runner or c.guard) else 5.0), c.hz
+                    c.hp, c.state, c.atk, c.t, c.cd = c.max_hp(), "rest", "", 2.0, 1.0
+                    if c.guard:
+                        c.state = "idle" if self.groups[c.site]["awake"] else "dormant"
                     c.active = False
                 continue
             near = [p for p in players if _dist(p["x"], p["z"], c.hx, c.hz) <= ACTIVE_R]
-            c.active = bool(near)
-            if not near:
+            c.active = bool(near) or (c.guard and c.state in ("chase", "return"))   # T151: ein Waechter kehrt auch heim, wenn keiner zusieht
+            if not c.active:
+                continue
+            if c.guard:
+                self._guard(c, dt, players, events)
+                out.append(c.entry())
                 continue
             self._step(c, dt, near, night, sight, lights, events)
             out.append(c.entry())
@@ -290,6 +365,61 @@ class CreatureSim:
             if not c.walk(c.yaw, (SPEED_NIGHT if night else SPEED_DAY) * dt, lights):
                 c.yaw += 1.9
 
+    def _guard(self, c, dt, players, events):
+        """T151: Ruinenwaechter. dormant (vor dem Nehmen: nichts, auch nicht beim Vorbeilaufen) | idle (wach, reglos am Posten) | chase | return.
+        Ausholen G_WINDUP_S, dann Schlag im Kegel (G_HIT_R, G_CONE_DEG) mit G_DAMAGE; je Waechter alle G_PERIOD, die Gruppe hoechstens alle G_GAP."""
+        g = self.groups[c.site]
+        if c.state == "dormant":
+            return
+        if c.state == "stun":
+            c.t -= dt
+            if c.t <= 0.0:
+                c.state = "chase" if g["aggro"] else "return"
+            return
+        inside = [p for p in players if _dist(p["x"], p["z"], g["gx"], g["gz"]) <= G_AGGRO_R]
+        target = min(inside, key=lambda p: _dist(p["x"], p["z"], c.x, c.z)) if inside else None
+        if c.atk:
+            c.at += dt
+            if c.atk == "windup":
+                if target is not None:
+                    c.yaw = math.atan2(target["z"] - c.z, target["x"] - c.x)
+                if c.at >= G_WINDUP_S - EPS:
+                    for p in players:   # der Schlag trifft, wer im Kegel steht (in der Regel das Ziel)
+                        if guard_cone(c, p["x"], p["z"]):
+                            events.append(("cblock" if shield_blocks(p, c.x, c.z) else "cdamage", c.i, p["id"]))
+                    c.atk, c.at = "strike", 0.0
+            elif c.atk == "strike":
+                if c.at >= STRIKE_S:
+                    c.atk, c.at = "recover", 0.0
+            elif c.at >= RECOVER_S:
+                c.atk, c.at = "", 0.0
+            return
+        if not g["aggro"]:
+            if _dist(c.x, c.z, c.hx, c.hz) > 0.5:
+                c.state = "return"
+                c.walk(math.atan2(c.hz - c.z, c.hx - c.x), min(G_SPEED * dt, _dist(c.x, c.z, c.hx, c.hz)), [])
+            else:
+                c.state = "idle"
+            return
+        c.state = "chase"
+        if target is None:
+            return   # Spieler gerade ausserhalb: stehen bleiben und warten (G_LEAVE_S laeuft in der Gruppe)
+        dist = _dist(target["x"], target["z"], c.x, c.z)
+        ang = math.atan2(target["z"] - c.z, target["x"] - c.x)
+        c.yaw = ang
+        if dist > G_HIT_R * 0.8:
+            for off in (0.0, 0.7, -0.7, 1.4, -1.4):
+                if c.walk(ang + off, G_SPEED * dt, []):
+                    break
+        elif self.clock >= c.due - EPS and self.clock >= g["next_atk"] - EPS:
+            # Plan nach vorgesehenen Zeitpunkten: das 10-Hz-Raster verschiebt einen Schlag hoechstens um einen Takt, ohne sich aufzusummieren
+            planned = max(c.due, g["next_atk"])
+            if planned < self.clock - dt - EPS:
+                planned = self.clock   # lange nicht in Reichweite: ab jetzt
+            c.atk, c.at = "windup", 0.0
+            c.due = planned + G_PERIOD
+            g["next_atk"] = planned + G_GAP
+
     def _attack(self, c, dt, target, lights, events):
         c.at += dt
         if c.atk == "windup":
@@ -321,11 +451,18 @@ class CreatureSim:
             return {"ok": False, "reason": "zu weit weg (%.1f m, hoechstens %.1f)" % (_dist(px, pz, c.x, c.z) if px is not None else -1, REACH_HIT)}
         if c.runner and c.atk != "recover" and c.state != "stun" and c.rng.random() < R_DODGE:
             return {"ok": True, "hp": c.hp, "killed": False, "dodged": True, "x": c.x, "z": c.z}   # T150: ausgewichen
+        if c.guard:   # T151: ein Hieb weckt die ganze Gruppe; Stein: kein Rueckstoss
+            g = self.groups[c.site]
+            g["awake"], g["aggro"], g["away"] = True, True, 0.0
+            for o in self.list:
+                if o.guard and o.site == c.site and o.state == "dormant":
+                    o.state = "idle"
         c.hp -= dmg
         if c.hp <= 0:
             c.hp, c.state, c.atk, c.respawn = 0, "dead", "", RESPAWN_S
             return {"ok": True, "hp": 0, "killed": True, "x": c.x, "z": c.z}
         ang = math.atan2(c.z - pz, c.x - px) if _dist(px, pz, c.x, c.z) > 0.01 else c.yaw + math.pi
-        c.walk(ang, KNOCKBACK, [])
+        if not c.guard:
+            c.walk(ang, KNOCKBACK, [])
         c.state, c.atk, c.t = "stun", "", STUN_S
         return {"ok": True, "hp": c.hp, "killed": False, "x": c.x, "z": c.z}

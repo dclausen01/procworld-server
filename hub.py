@@ -948,6 +948,8 @@ class Handler(socketserver.StreamRequestHandler):
             self.creature_init(c, msg)
         elif t == "chit":
             self.chit(c, msg)
+        elif t == "guard_wake":
+            self.guard_wake(c, msg)
         elif t in ("pony_init", "pfeed", "pmount", "pdismount", "phit"):
             self.pony_msg(c, t, msg)
         elif t == "ping":
@@ -968,6 +970,13 @@ class Handler(socketserver.StreamRequestHandler):
             w.broadcast(snap)
             sys.stderr.write("%s %s: %d Kreaturen von %s uebernommen\n" % (time.strftime("%H:%M:%S"), w.name, len(w.creatures.list), c.name))
             sys.stderr.flush()
+
+    def guard_wake(self, c, msg):
+        """T151: ein Client hat das Fundstueck einer Ruine genommen: deren Waechter erwachen (fuer alle). Nur ein Vermerk im Log, keine Antwort."""
+        w = c.world
+        with w.lock:
+            if w.creatures is not None and w.creatures.wake(str(msg.get("site", ""))[:64]):
+                w.vote_log("WAECHTER %s erwacht (Fundstueck genommen von %s)" % (str(msg.get("site", ""))[:64], c.name))
 
     def chit(self, c, msg):
         w = c.world
