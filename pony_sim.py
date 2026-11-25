@@ -9,7 +9,10 @@ HOME_R = 20.0
 ACTIVE_R = 60.0
 TRUST_START = 0.30
 TRUST_CAP_UNFED = 0.65      # ohne Fuettern hoechstens 0,65: Naehe schafft Vertrauen, die Bindung kommt vom Futter
-TRUST_RATE_NEAR = 0.15 / 60.0   # je Sekunde bei Aufenthalt < 8 m und Tempo < 2,5 m/s
+TRUST_RATE_NEAR = 0.30 / 15.0   # T169: je Sekunde bei Aufenthalt < 8 m und Tempo < 2,5 m/s -> 0,30 bis 0,60 in 15 s
+TAME_AT = 0.60          # T169: einmal erreicht -> dauerhaft zahm (keine Flucht, kein Verlust durch Sprint/Weggehen)
+SHY_S, SHY_R = 60.0, 6.0   # T169: Werkzeugtreffer erschreckt auch ein zahmes Pony (60 s Abstand), zahm bleibt es
+FEED_MAX, FEED_DECAY_S = 5, 600.0   # T169: Zaehler 0..5, verfaellt um 1 je 10 min
 NEAR_R, NEAR_SPEED = 8.0, 2.5
 SPRINT_R, SPRINT_SPEED, SPRINT_DROP, SPRINT_COOLDOWN = 5.0, 6.5, 0.30, 3.0
 HIT_DROP = 0.50
@@ -17,7 +20,7 @@ FAR_R, FAR_RATE = 20.0, 0.10 / 60.0   # -0,10 je 60 s jenseits 20 m (vom naechst
 FLEE_TRUST, FLEE_R, FLEE_SPEED_MIN = 0.6, 16.0, 3.0
 FLEE_PACE, WANDER_PACE = 5.0, 0.8
 FEED_MIN_TRUST, FEED_REACH, FEED_GAIN = 0.55, 2.5 + 1.0, 0.10   # Reichweite mit Schlupf fuer Netzverzoegerung
-MOUNT_MIN_TRUST, MOUNT_MIN_FEEDS, MOUNT_REACH = 0.6, 5, 2.5 + 1.0
+MOUNT_MIN_TRUST, MOUNT_MIN_FEEDS, MOUNT_REACH = 0.6, 3, 2.5 + 1.0   # T169: reitbar (einmal 5 Gaben) und Zaehler >= 3
 HIT_REACH = 3.0 + 1.5
 GRID_N = 19
 GRID_CELL = 2.0
@@ -37,7 +40,11 @@ class Pony:
         grid = d.get("grid")
         self.grid = grid if isinstance(grid, str) and len(grid) == GRID_N * GRID_N and set(grid) <= {"0", "1"} else None
         self.trust = float(d.get("trust", TRUST_START))
-        self.feeds = int(d.get("feeds", 0))
+        self.feeds = min(int(d.get("feeds", 0)), FEED_MAX)
+        self.tame = bool(d.get("tame", self.trust >= TAME_AT))          # T169 (aeltere Staende: zahm, wer schon 0,60 hatte)
+        self.rideable = bool(d.get("rideable", int(d.get("feeds", 0)) >= FEED_MAX))
+        self.fd_t = float(d.get("fd_t", 0.0))
+        self.shy = 0.0
         self.rider = 0            # Spieler-id; wird nicht gespeichert
         self.state = "graze"      # graze | wander | flee | calm | ridden
         self.t = 2.0
@@ -45,10 +52,11 @@ class Pony:
         self.rng = random.Random(seed * 7919 + i)
 
     def entry(self):
-        return [self.i, round(self.x, 2), round(self.z, 2), round(self.yaw, 3), self.state, round(self.trust, 3), self.feeds, self.rider]
+        return [self.i, round(self.x, 2), round(self.z, 2), round(self.yaw, 3), self.state, round(self.trust, 3), self.feeds, self.rider, int(self.tame), int(self.rideable)]
 
     def saved(self):
-        d = {"hx": self.hx, "hz": self.hz, "x": round(self.x, 2), "z": round(self.z, 2), "yaw": round(self.yaw, 3), "trust": round(self.trust, 4), "feeds": self.feeds}
+        d = {"hx": self.hx, "hz": self.hz, "x": round(self.x, 2), "z": round(self.z, 2), "yaw": round(self.yaw, 3), "trust": round(self.trust, 4), "feeds": self.feeds,
+             "tame": self.tame, "rideable": self.rideable, "fd_t": round(self.fd_t, 1)}
         if self.grid:
             d["grid"] = self.grid
         return d
@@ -72,8 +80,23 @@ class Pony:
         return True
 
     def set_trust(self, v):
-        cap = 1.0 if self.feeds > 0 else TRUST_CAP_UNFED
+        cap = 1.0 if (self.feeds > 0 or self.rideable) else TRUST_CAP_UNFED
         self.trust = min(max(v, 0.0), cap)
+        if self.trust >= TAME_AT - 1e-9:
+            self.tame = True
+
+    def decay(self, dt):
+        """T169: Futterzaehler -1 je FEED_DECAY_S (laeuft fuer alle Ponys, auch ohne Spieler in der Naehe). True, wenn sich etwas geaendert hat."""
+        if self.feeds <= 0:
+            self.fd_t = 0.0
+            return False
+        self.fd_t += dt
+        ch = False
+        while self.fd_t >= FEED_DECAY_S and self.feeds > 0:
+            self.fd_t -= FEED_DECAY_S
+            self.feeds -= 1
+            ch = True
+        return ch
 
 
 class PonySim:
@@ -119,6 +142,8 @@ class PonySim:
         out = []
         by_id = {p["id"]: p for p in players}
         for p in self.list:
+            if p.decay(dt):
+                self.changed = True
             if p.rider:
                 r = by_id.get(p.rider)
                 if r is None:
@@ -143,24 +168,32 @@ class PonySim:
         v = p.trust
         if any(_dist(q["x"], q["z"], p.x, p.z) < NEAR_R and q.get("speed", 0.0) < NEAR_SPEED for q in near_pl):
             v += TRUST_RATE_NEAR * dt
-        if p.sprint_cd <= 0.0 and any(_dist(q["x"], q["z"], p.x, p.z) < SPRINT_R and q.get("speed", 0.0) > SPRINT_SPEED for q in near_pl):
-            v -= SPRINT_DROP
-            p.sprint_cd = SPRINT_COOLDOWN
-        if dmin > FAR_R:
-            v -= FAR_RATE * dt
+        if not p.tame:   # T169: zahm verliert nichts mehr durch Sprint und Weggehen
+            if p.sprint_cd <= 0.0 and any(_dist(q["x"], q["z"], p.x, p.z) < SPRINT_R and q.get("speed", 0.0) > SPRINT_SPEED for q in near_pl):
+                v -= SPRINT_DROP
+                p.sprint_cd = SPRINT_COOLDOWN
+            if dmin > FAR_R:
+                v -= FAR_RATE * dt
         before = p.trust
         p.set_trust(v)
         if abs(p.trust - before) > 1e-9:
             self.changed = True
         # --- Verhalten ---
+        if p.shy > 0.0:   # T169: erschrocken: haelt SHY_R Abstand, bleibt zahm
+            p.shy = max(p.shy - dt, 0.0)
+            p.state = "shy"
+            q = min(near_pl, key=lambda s: _dist(s["x"], s["z"], p.x, p.z))
+            if _dist(q["x"], q["z"], p.x, p.z) < SHY_R:
+                p.walk(math.atan2(p.z - q["z"], p.x - q["x"]), FLEE_PACE * 0.6 * dt)
+            return
         scary = [q for q in near_pl if _dist(q["x"], q["z"], p.x, p.z) < FLEE_R and q.get("speed", 0.0) > FLEE_SPEED_MIN]
-        if p.trust < FLEE_TRUST and scary:
+        if not p.tame and p.trust < FLEE_TRUST and scary:
             q = min(scary, key=lambda s: _dist(s["x"], s["z"], p.x, p.z))
             p.state = "flee"
             p.walk(math.atan2(p.z - q["z"], p.x - q["x"]), FLEE_PACE * dt)
             return
-        if p.trust >= FLEE_TRUST:
-            if p.state in ("flee", "wander", "graze"):
+        if p.tame or p.trust >= FLEE_TRUST:
+            if p.state in ("flee", "wander", "graze", "shy"):
                 p.state = "calm"   # bleibt stehen, laesst bis 1,5 m heran
             return
         p.t -= dt
@@ -182,12 +215,18 @@ class PonySim:
             return {"ok": False, "reason": p}
         if px is None or _dist(px, pz, p.x, p.z) > FEED_REACH:
             return {"ok": False, "reason": "Pony ist zu weit weg"}
-        if p.trust < FEED_MIN_TRUST:
-            return {"ok": False, "reason": "Pony traut dir noch nicht (%.2f, ab %.2f)" % (p.trust, FEED_MIN_TRUST)}
-        p.feeds += 1
+        if not p.tame:   # T169: Fuettern setzt zahm voraus
+            return {"ok": False, "reason": "Das Pony traut dir noch nicht"}
+        if p.shy > 0.0:
+            return {"ok": False, "reason": "Das Pony ist erschrocken"}
+        if p.feeds <= 0:
+            p.fd_t = 0.0
+        p.feeds = min(p.feeds + 1, FEED_MAX)
+        if p.feeds >= FEED_MAX:
+            p.rideable = True   # T169: dauerhaft reitbar
         p.set_trust(p.trust + FEED_GAIN)
         self.changed = True
-        return {"ok": True, "feeds": p.feeds, "trust": round(p.trust, 3)}
+        return {"ok": True, "feeds": p.feeds, "trust": round(p.trust, 3), "rideable": p.rideable}
 
     def mount(self, i, pid, px, pz):
         p = self._get(i)
@@ -199,8 +238,10 @@ class PonySim:
             return {"ok": False, "reason": "Pony ist schon besetzt"}
         if px is None or _dist(px, pz, p.x, p.z) > MOUNT_REACH:
             return {"ok": False, "reason": "Pony ist zu weit weg"}
-        if p.feeds < MOUNT_MIN_FEEDS or p.trust < MOUNT_MIN_TRUST:
-            return {"ok": False, "reason": "Pony traut dir noch nicht genug (%d/%d gefuettert, Zutraulichkeit %.2f)" % (p.feeds, MOUNT_MIN_FEEDS, p.trust)}
+        if not p.rideable:
+            return {"ok": False, "reason": "Das Pony traut dir noch nicht genug (%d/%d gefuettert)" % (p.feeds, FEED_MAX)}
+        if p.feeds < MOUNT_MIN_FEEDS:
+            return {"ok": False, "reason": "Das Pony braucht erst einen Flachs"}
         p.rider, p.state = pid, "ridden"
         return {"ok": True, "rider": pid}
 
@@ -220,7 +261,10 @@ class PonySim:
             return {"ok": False, "reason": p}
         if px is None or _dist(px, pz, p.x, p.z) > HIT_REACH:
             return {"ok": False, "reason": "zu weit weg"}
-        p.set_trust(p.trust - HIT_DROP)
+        if p.tame:   # T169: erschrickt 60 s, bleibt zahm
+            p.shy = SHY_S
+        else:
+            p.set_trust(p.trust - HIT_DROP)
         self.changed = True
         return {"ok": True, "trust": round(p.trust, 3)}
 

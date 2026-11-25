@@ -1110,7 +1110,7 @@ class Handler(socketserver.StreamRequestHandler):
                 if not res["ok"]:
                     c.send({"t": "pfeed", "ok": False, "i": i, "reason": res["reason"]})
                     return
-                w.send_near(w.ponies.list[i].x, w.ponies.list[i].z, {"t": "pfeed", "ok": True, "i": i, "feeds": res["feeds"], "trust": res["trust"], "by_id": c.id})
+                w.send_near(w.ponies.list[i].x, w.ponies.list[i].z, {"t": "pfeed", "ok": True, "i": i, "feeds": res["feeds"], "trust": res["trust"], "rideable": res.get("rideable", False), "by_id": c.id})
             elif t == "pmount":
                 res = w.ponies.mount(i, c.id, px, pz)
                 if not res["ok"]:

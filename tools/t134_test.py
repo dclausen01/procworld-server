@@ -94,12 +94,19 @@ try:
     check("pony_init: Hub verteilt den Stand (2 Ponys, Zutraulichkeit 0,30, Futter 0, kein Reiter)", full is not None and full["full"] and full["list"][0][5] == 0.3 and full["list"][0][6] == 0 and full["list"][0][7] == 0, str(full and full["list"][0]))
     b = Player("Ben", "bbbb2222", 100.0, 101.5)
     # --- Zutraulichkeit: beide stehen ruhig in 8 m (hier 5 m) -> einmal, nicht doppelt gezaehlt ---
+    # T169: 0,30 -> 0,60 in 15 s Pony-Zeit (0,02/s). Gemessen wird die Zeit bis 0,60 aus dem Zustandsstrom: einmal gezaehlt ~15 s, je Spieler doppelt ~7,5 s.
     t0 = time.time()
-    time.sleep(120.0 / SPEED + 1.0)
+    t60 = None
+    while time.time() - t0 < 40.0 / SPEED + 2.0:
+        e0 = a.entry(0)
+        if t60 is None and e0 is not None and e0[5] >= 0.60 - 1e-6:
+            t60 = (time.time() - t0) * SPEED
+        time.sleep(0.02)
     ea, eb = a.entry(0), b.entry(0)
-    print("METRIC zutraulichkeit_nach_120s_pony_zeit anna=%s ben=%s" % (ea and ea[5], eb and eb[5]))
-    check("Zutraulichkeit nach 120 s Pony-Zeit Nähe: bei beiden gleich (±0,02)", ea is not None and eb is not None and abs(ea[5] - eb[5]) <= 0.02, "A %.3f, B %.3f" % (ea[5], eb[5]))
-    check("... und = 0,30 + 0,30 (2 min x 0,15/min), also 0,60 ±0,05 - EINMAL gezaehlt, nicht je Spieler", abs(ea[5] - 0.60) <= 0.05, "%.3f (bei doppelter Zaehlung waeren es 0,90 > Deckel 0,65)" % ea[5])
+    print("METRIC zutraulichkeit_060_nach %s s Pony-Zeit (anna=%s ben=%s, danach Deckel)" % (t60 and round(t60, 1), ea and ea[5], eb and eb[5]))
+    check("Zutraulichkeit bei beiden gleich (±0,02)", ea is not None and eb is not None and abs(ea[5] - eb[5]) <= 0.02, "A %.3f, B %.3f" % (ea[5], eb[5]))
+    check("T169 0,30 -> 0,60 nach 15 s Pony-Zeit ±3 (10-Hz-Takt bei zehnfacher Hub-Zeit) - EINMAL gezaehlt, nicht je Spieler (doppelt waeren es 7,5 s)", t60 is not None and abs(t60 - 15.0) <= 3.0, "%s s" % t60)
+    check("T169 zahm im Hub-Stand (Eintrag Feld 8)", ea is not None and len(ea) >= 10 and ea[8] == 1, str(ea))
     check("ohne Fuettern hoechstens 0,65", ea[5] <= 0.65 + 1e-6, "")
     # --- Fuettern ist eine Hub-Operation ---
     time.sleep(0.3)
@@ -176,7 +183,10 @@ try:
     a.c.msgs.clear()
     a.c.send(t="phit", i=0)
     rh = a.c.of("phit", timeout=2.0)
-    check("Treffer mit Werkzeug: -0,50 (Zutraulichkeit %.2f -> %s)" % (before, rh.get("trust") if rh else None), rh is not None and rh.get("ok") and abs(max(before - 0.5, 0.0) - rh["trust"]) < 0.06, str(rh))
+    time.sleep(0.5)
+    eh = b.entry(0)
+    check("T169 Treffer auf ein zahmes Pony: erschrickt (Zustand shy), Zutraulichkeit %.2f bleibt (%s), zahm bleibt" % (before, rh.get("trust") if rh else None),
+          rh is not None and rh.get("ok") and abs(before - rh["trust"]) < 0.06 and eh is not None and eh[4] == "shy" and eh[8] == 1, str(eh))
     # Speicher: Stand im Hub-Stand
     for p in (a, b, far):
         p.stop()
@@ -187,6 +197,7 @@ try:
     save = json.loads((D / "testwelt" / "save.json").read_text())
     ponies = save.get("ponies")
     print("METRIC save_ponies %s" % ([(round(p["trust"], 3), p["feeds"]) for p in ponies] if ponies else None))
+    check("T169 Hub-Stand traegt zahm und reitbar (Pony 0 nach 5 Gaben)", ponies is not None and ponies[0].get("tame") is True and ponies[0].get("rideable") is True, str(ponies and ponies[0]))
     check("Herden stehen im Hub-Stand (save.json 'ponies': Zutraulichkeit, Futter, Stellen)", ponies is not None and len(ponies) == 2 and ponies[0]["feeds"] == 5, str(ponies and [(round(p["trust"], 3), p["feeds"]) for p in ponies]))
     # --- Neustart: Herden kommen aus dem Hub-Stand ---
     hub = start_hub(D)
