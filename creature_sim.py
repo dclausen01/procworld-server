@@ -39,6 +39,14 @@ G_CONE_DEG = 45.0        # Kegel: halber Winkel
 G_DAMAGE = 2
 G_PERIOD = 2.5           # Takt je Waechter (Beginn zu Beginn)
 G_WINDUP_S = 0.9
+# T153: Schattenwolf (kind "wolf", nur nachts) und Bergriese (kind "giant"); gleiche Zahlen wie scripts/creatures.gd
+W_HP, W_SPEED, W_WALK = 8, 5.0, 1.6
+W_SIGHT, W_LOSE, W_REVIER = 22.0, 35.0, 40.0
+W_BITE_R, W_BITE_DEG, W_DAMAGE, W_WINDUP_S, W_CD = 2.2, 45.0, 2, 0.35, 1.5
+W_SCENT_S = 3.0          # Spieler im tiefen Wasser (pos.dw) -> nach so vielen Sekunden ist die Spur weg
+GI_HP, GI_SPEED = 40, 0.8
+GI_SCENT, GI_LOSE, GI_REVIER = 25.0, 35.0, 40.0
+GI_TRIGGER, GI_SLAM_R, GI_DAMAGE, GI_WARN_S, GI_RECOVER_S, GI_CD = 4.0, 6.0, 3, 1.5, 0.8, 2.0
 # T152: Pfeile. Der Schuetze entscheidet ueber den Treffer; der Hub prueft nur Plausibilitaet (Abstand, Schaden in 0,5-Schritten) und fuehrt die Lebenspunkte.
 ARROW_MAX_DMG = 3.0
 ARROW_MAX_R = 90.0       # Abstand Schuetze -> Kreatur (Reichweite bei 45 Grad ~70 m, mit Luft fuer Netzverzoegerung)
@@ -60,7 +68,10 @@ class Creature:
         grid = d.get("grid")
         self.runner = d.get("kind") == "runner"
         self.guard = d.get("kind") == "guard"
-        self.gn = GRID_NG if self.guard else GRID_N
+        self.wolf = d.get("kind") == "wolf"
+        self.giant = d.get("kind") == "giant"
+        self.gn = GRID_NG if (self.guard or self.wolf or self.giant) else GRID_N
+        self.scent = -1.0
         self.grid = grid if isinstance(grid, str) and len(grid) == self.gn * self.gn and set(grid) <= {"0", "1", "2"} else None
         self.site = str(d.get("site", "")) if self.guard else ""
         self.gx, self.gz = float(d.get("gx", self.hx)), float(d.get("gz", self.hz))
@@ -80,7 +91,15 @@ class Creature:
         self.rng = random.Random(seed * 1000003 + i)
 
     def max_hp(self):
-        return R_HP if self.runner else (G_HP if self.guard else HP)
+        if self.runner:
+            return R_HP
+        if self.guard:
+            return G_HP
+        if self.wolf:
+            return W_HP
+        if self.giant:
+            return GI_HP
+        return HP
 
     def entry(self):
         e = [self.i, round(self.x, 2), round(self.z, 2), round(self.yaw, 3), self.state, self.atk, round(self.hp, 2)]
@@ -110,12 +129,12 @@ class Creature:
         nx, nz = self.x + math.cos(ang) * dist, self.z + math.sin(ang) * dist
         offx, offz = nx - self.hx, nz - self.hz
         r = math.hypot(offx, offz)
-        rr = R_REVIER if self.runner else (G_AGGRO_R if self.guard else REVIER_R)
+        rr = R_REVIER if self.runner else (G_AGGRO_R if self.guard else (W_REVIER if self.wolf else (GI_REVIER if self.giant else REVIER_R)))
         if r > rr:   # am Rand des Reviers entlang gleiten
             nx, nz = self.hx + offx / r * rr, self.hz + offz / r * rr
         if not self.walkable(nx, nz):
             return False
-        if not self.guard and in_light(nx, nz, lights) and not in_light(self.x, self.z, lights):
+        if not self.guard and not self.giant and in_light(nx, nz, lights) and not in_light(self.x, self.z, lights):
             return False   # T151: Waechter meiden kein Licht
         self.x, self.z, self.yaw = nx, nz, ang
         return True
@@ -136,6 +155,17 @@ def shield_blocks(target, cx, cz):
     fx, fz = -math.sin(yaw), -math.cos(yaw)   # Godot: Blick = -Z, um yaw gedreht
     cosang = (dx * fx + dz * fz) / d
     return cosang >= math.cos(math.radians(SHIELD_HALF_DEG))
+
+
+def cone(c, x, z, r, deg):
+    """Steht (x, z) im Kegel vor c (Reichweite r, halber Winkel deg)?"""
+    dx, dz = x - c.x, z - c.z
+    d = math.hypot(dx, dz)
+    if d > r:
+        return False
+    if d < 1e-6:
+        return True
+    return (dx * math.cos(c.yaw) + dz * math.sin(c.yaw)) / d >= math.cos(math.radians(deg))
 
 
 def guard_cone(c, x, z):
@@ -219,7 +249,7 @@ class CreatureSim:
             if c.state == "dead":
                 c.respawn -= dt   # die Uhr laeuft auch ohne Spieler weiter
                 if c.respawn <= 0.0:
-                    c.x, c.z = c.hx + (0.0 if (c.runner or c.guard) else 5.0), c.hz
+                    c.x, c.z = c.hx + (0.0 if (c.runner or c.guard or c.wolf or c.giant) else 5.0), c.hz
                     c.hp, c.state, c.atk, c.t, c.cd = c.max_hp(), "rest", "", 2.0, 1.0
                     if c.guard:
                         c.state = "idle" if self.groups[c.site]["awake"] else "dormant"
@@ -232,6 +262,15 @@ class CreatureSim:
             if c.guard:
                 self._guard(c, dt, players, events)
                 out.append(c.entry())
+                continue
+            if c.giant:
+                self._giant(c, dt, near, events)
+                out.append(c.entry())
+                continue
+            if c.wolf and not night:   # T153: tags verborgen, am Platz
+                if c.state != "hidden":
+                    c.state, c.atk, c.scent, c.x, c.z = "hidden", "", -1.0, c.hx, c.hz
+                    out.append(c.entry())
                 continue
             self._step(c, dt, near, night, sight, lights, events)
             out.append(c.entry())
@@ -261,6 +300,9 @@ class CreatureSim:
             return
         if c.runner:
             self._runner(c, dt, target, dist, night, lights, events)
+            return
+        if c.wolf:
+            self._wolf(c, dt, target, dist, lights, events)
             return
         if c.atk:
             self._attack(c, dt, target, lights, events)
@@ -423,6 +465,108 @@ class CreatureSim:
             c.due = planned + G_PERIOD
             g["next_atk"] = planned + G_GAP
 
+    def _wolf(self, c, dt, target, dist, lights, events):
+        """T153: Schattenwolf (nachts). Biss im Kegel nach W_WINDUP_S; Ziel im tiefen Wasser (pos.dw) -> nach W_SCENT_S Spur weg, heim."""
+        if c.state == "hidden":
+            c.state, c.t = "rest", 1.0
+        if c.state == "chase":   # die Wasser-Frist laeuft in jedem Zustand der Verfolgung, auch waehrend eines Bisses
+            if c.scent >= 0.0:
+                c.scent += dt
+                if c.scent >= W_SCENT_S - EPS:
+                    c.state, c.scent, c.atk = "return", -1.0, ""
+                    return
+            elif target.get("dw"):
+                c.scent = 0.0
+        if c.atk:
+            c.at += dt
+            if c.atk == "windup":
+                c.yaw = math.atan2(target["z"] - c.z, target["x"] - c.x)
+                if c.at >= W_WINDUP_S - EPS:
+                    if cone(c, target["x"], target["z"], W_BITE_R, W_BITE_DEG) and not in_light(target["x"], target["z"], lights):
+                        events.append(("cblock" if shield_blocks(target, c.x, c.z) else "cdamage", c.i, target["id"]))
+                    c.atk, c.at = "strike", 0.0
+            elif c.atk == "strike":
+                if c.at >= STRIKE_S:
+                    c.atk, c.at = "recover", 0.0
+            elif c.at >= RECOVER_S:
+                c.atk, c.at = "", 0.0
+            return
+        if c.state == "return":
+            dh = _dist(c.hx, c.hz, c.x, c.z)
+            if dh < 2.0:
+                c.state, c.t = "rest", 2.0
+            else:
+                c.walk(math.atan2(c.hz - c.z, c.hx - c.x), W_WALK * 2.0 * dt, lights)
+            return
+        chasing = c.state == "chase"
+        if dist < W_SIGHT or (chasing and dist < W_LOSE):
+            c.state = "chase"
+            ang = math.atan2(target["z"] - c.z, target["x"] - c.x)
+            c.yaw = ang
+            if dist > W_BITE_R * 0.85:
+                for off in (0.0, 0.6, -0.6, 1.2, -1.2):
+                    if c.walk(ang + off, W_SPEED * dt, lights):
+                        break
+            elif c.cd <= 0.0 and not in_light(target["x"], target["z"], lights):
+                c.atk, c.at, c.cd = "windup", 0.0, W_CD
+            return
+        if chasing:
+            c.state, c.t, c.scent = "rest", 1.5, -1.0
+        c.t -= dt
+        if c.t <= 0.0:
+            if c.state == "patrol":
+                c.state, c.t = "rest", 1.0 + c.rng.random() * 3.0
+            else:
+                c.state, c.t = "patrol", 2.0 + c.rng.random() * 3.0
+                offx, offz = c.x - c.hx, c.z - c.hz
+                c.yaw = math.atan2(-offz, -offx) if math.hypot(offx, offz) > W_REVIER * 0.5 else c.rng.random() * math.tau
+        if c.state == "patrol":
+            if not c.walk(c.yaw, W_WALK * dt, lights):
+                c.yaw += 1.9
+
+    def _giant(self, c, dt, near, events):
+        """T153: Bergriese. Wittert den naechsten Spieler auf GI_SCENT, Vorwarnung GI_WARN_S, dann Flaechenschlag auf ALLE Spieler in GI_SLAM_R
+        (kein Schild-Block). Geht durch Wasser (Raster vom Client), meidet kein Licht."""
+        c.cd = max(c.cd - dt, 0.0)
+        if c.state == "stun":
+            c.t -= dt
+            if c.t <= 0.0:
+                c.state = "chase"
+            return
+        if c.atk:
+            c.at += dt
+            if c.atk == "windup":
+                if c.at >= GI_WARN_S - EPS:
+                    for p in near:
+                        if _dist(p["x"], p["z"], c.x, c.z) <= GI_SLAM_R:
+                            events.append(("cdamage", c.i, p["id"]))
+                    c.atk, c.at, c.cd = "strike", 0.0, GI_CD
+            elif c.atk == "strike":
+                if c.at >= STRIKE_S:
+                    c.atk, c.at = "recover", 0.0
+            elif c.at >= GI_RECOVER_S:
+                c.atk, c.at = "", 0.0
+            return
+        target = min(near, key=lambda p: _dist(p["x"], p["z"], c.x, c.z)) if near else None
+        dist = _dist(target["x"], target["z"], c.x, c.z) if target else 1e9
+        chasing = c.state == "chase"
+        if dist < GI_SCENT or (chasing and dist < GI_LOSE):
+            c.state = "chase"
+            ang = math.atan2(target["z"] - c.z, target["x"] - c.x)
+            c.yaw = ang
+            if dist > GI_TRIGGER:
+                for off in (0.0, 0.6, -0.6, 1.2, -1.2):
+                    if c.walk(ang + off, GI_SPEED * dt, []):
+                        break
+            elif c.cd <= 0.0:
+                c.atk, c.at = "windup", 0.0
+            return
+        if _dist(c.x, c.z, c.hx, c.hz) > 1.0:
+            c.state = "return"
+            c.walk(math.atan2(c.hz - c.z, c.hx - c.x), GI_SPEED * dt, [])
+        else:
+            c.state = "rest"
+
     def _attack(self, c, dt, target, lights, events):
         c.at += dt
         if c.atk == "windup":
@@ -471,6 +615,8 @@ class CreatureSim:
     def _apply_hit(self, c, dmg, px, pz, knock):
         if c.state == "dead":
             return {"ok": False, "reason": "schon erledigt"}
+        if c.state == "hidden":
+            return {"ok": False, "reason": "nicht zu sehen"}   # T153: Wolf bei Tag
         if c.runner and c.atk != "recover" and c.state != "stun" and c.rng.random() < R_DODGE:
             return {"ok": True, "hp": c.hp, "killed": False, "dodged": True, "x": c.x, "z": c.z}   # T150: ausgewichen
         if c.guard:   # T151: ein Hieb weckt die ganze Gruppe; Stein: kein Rueckstoss
@@ -484,7 +630,7 @@ class CreatureSim:
             c.hp, c.state, c.atk, c.respawn = 0, "dead", "", RESPAWN_S
             return {"ok": True, "hp": 0, "killed": True, "x": c.x, "z": c.z}
         ang = math.atan2(c.z - pz, c.x - px) if _dist(px, pz, c.x, c.z) > 0.01 else c.yaw + math.pi
-        if knock and not c.guard:   # Pfeile stossen nicht zurueck
+        if knock and not c.guard and not c.giant:   # Pfeile stossen nicht zurueck; T153: der Riese wankt nicht
             c.walk(ang, KNOCKBACK, [])
         c.state, c.atk, c.t = "stun", "", STUN_S
         return {"ok": True, "hp": c.hp, "killed": False, "x": c.x, "z": c.z}

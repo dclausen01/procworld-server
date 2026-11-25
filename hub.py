@@ -636,7 +636,7 @@ class HubWorld:
         if self.creatures is None or dt < CREATURE_TICK_S:
             return
         self.creature_last = now
-        players = [{"id": c.id, "x": c.pos["x"], "z": c.pos["z"], "yaw": c.pos.get("yaw", 0.0), "sh": c.pos.get("sh", False)} for c in self.clients.values() if c.pos is not None]
+        players = [{"id": c.id, "x": c.pos["x"], "z": c.pos["z"], "yaw": c.pos.get("yaw", 0.0), "sh": c.pos.get("sh", False), "dw": bool(c.pos.get("dw", False))} for c in self.clients.values() if c.pos is not None]   # T153: dw = im tiefen Wasser
         lights = [(c.pos["x"], c.pos["z"], c.pos.get("lr", 0.0)) for c in self.clients.values() if c.pos is not None and c.pos.get("lr", 0.0) > 0.0]
         entries, events = self.creatures.tick(dt, players, self.is_night(), lights)
         for kind, i, pid in events:
@@ -925,6 +925,7 @@ class Handler(socketserver.StreamRequestHandler):
             pos["lr"] = float(lr) if isinstance(lr, (int, float)) and not isinstance(lr, bool) and 0.0 <= lr <= 12.0 else 0.0
             sh = msg.get("sh") is True   # T149: Schild oben (nur der Zustand; die Entscheidung trifft der Hub)
             pos["sh"] = sh
+            pos["dw"] = msg.get("dw") is True   # T153: Spieler im tiefen Wasser (>= 1,5 m; der Hub kennt kein Gelaende): verwischt die Spur des Wolfs
             if c.pos is None or c.pos.get("sh", False) != sh:
                 w.vote_log("SCHILD %s %s" % (c.name, "hebt das Schild" if sh else "senkt das Schild"))
             c.pos = pos
@@ -966,7 +967,10 @@ class Handler(socketserver.StreamRequestHandler):
         w = c.world
         with w.lock:
             if w.creatures is not None:
-                return   # der erste Client gewinnt; spaetere Zeilen (Wettlauf beim ersten Beitritt) werden ignoriert
+                # der erste Client gewinnt. Wer zu spaet kam (sein welcome hatte noch keine Kreaturen), bekommt den vollen Stand,
+                # sonst bliebe er ohne Kreaturen, bis er in die Naehe einer aktiven kommt (Nebenbefund T153)
+                c.send({"t": "creatures", "full": True, "list": w.creatures.snapshot()})
+                return
             entries = creature_sim.CreatureSim.parse(msg.get("list"))   # ValueError -> error-Antwort ueber loop()
             w.creatures = creature_sim.CreatureSim(entries, seed=int(w.state["seed"]) if w.state else 0)
             w.creature_last = time.monotonic()
