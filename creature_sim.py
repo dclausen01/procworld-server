@@ -47,6 +47,8 @@ W_SCENT_S = 3.0          # Spieler im tiefen Wasser (pos.dw) -> nach so vielen S
 GI_HP, GI_SPEED = 40, 0.8
 GI_SCENT, GI_LOSE, GI_REVIER = 25.0, 35.0, 40.0
 GI_TRIGGER, GI_SLAM_R, GI_DAMAGE, GI_WARN_S, GI_RECOVER_S, GI_CD = 4.0, 6.0, 3, 1.5, 0.8, 2.0
+# T154: Farbvarianten A..D (Index 0..3): Faktor auf die Leben (Schaden rechnet der getroffene Client)
+VAR_HP = (0.7, 1.0, 1.4, 2.0)
 # T152: Pfeile. Der Schuetze entscheidet ueber den Treffer; der Hub prueft nur Plausibilitaet (Abstand, Schaden in 0,5-Schritten) und fuehrt die Lebenspunkte.
 ARROW_MAX_DMG = 3.0
 ARROW_MAX_R = 90.0       # Abstand Schuetze -> Kreatur (Reichweite bei 45 Grad ~70 m, mit Luft fuer Netzverzoegerung)
@@ -72,6 +74,8 @@ class Creature:
         self.giant = d.get("kind") == "giant"
         self.gn = GRID_NG if (self.guard or self.wolf or self.giant) else GRID_N
         self.scent = -1.0
+        v = d.get("var", 1)
+        self.var = v if isinstance(v, int) and not isinstance(v, bool) and 0 <= v <= 3 else 1
         self.grid = grid if isinstance(grid, str) and len(grid) == self.gn * self.gn and set(grid) <= {"0", "1", "2"} else None
         self.site = str(d.get("site", "")) if self.guard else ""
         self.gx, self.gz = float(d.get("gx", self.hx)), float(d.get("gz", self.hz))
@@ -92,14 +96,16 @@ class Creature:
 
     def max_hp(self):
         if self.runner:
-            return R_HP
-        if self.guard:
-            return G_HP
-        if self.wolf:
-            return W_HP
-        if self.giant:
-            return GI_HP
-        return HP
+            base = R_HP
+        elif self.guard:
+            base = G_HP
+        elif self.wolf:
+            base = W_HP
+        elif self.giant:
+            base = GI_HP
+        else:
+            base = HP
+        return round(base * VAR_HP[self.var], 1)   # T154: Variante
 
     def entry(self):
         e = [self.i, round(self.x, 2), round(self.z, 2), round(self.yaw, 3), self.state, self.atk, round(self.hp, 2)]
@@ -632,5 +638,6 @@ class CreatureSim:
         ang = math.atan2(c.z - pz, c.x - px) if _dist(px, pz, c.x, c.z) > 0.01 else c.yaw + math.pi
         if knock and not c.guard and not c.giant:   # Pfeile stossen nicht zurueck; T153: der Riese wankt nicht
             c.walk(ang, KNOCKBACK, [])
+        c.hp = round(c.hp, 2)   # T154: Kommazahlen (4,2 - 3) ohne Rundungsrest
         c.state, c.atk, c.t = "stun", "", STUN_S
         return {"ok": True, "hp": c.hp, "killed": False, "x": c.x, "z": c.z}
