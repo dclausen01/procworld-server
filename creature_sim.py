@@ -39,6 +39,9 @@ G_CONE_DEG = 45.0        # Kegel: halber Winkel
 G_DAMAGE = 2
 G_PERIOD = 2.5           # Takt je Waechter (Beginn zu Beginn)
 G_WINDUP_S = 0.9
+# T152: Pfeile. Der Schuetze entscheidet ueber den Treffer; der Hub prueft nur Plausibilitaet (Abstand, Schaden in 0,5-Schritten) und fuehrt die Lebenspunkte.
+ARROW_MAX_DMG = 3.0
+ARROW_MAX_R = 90.0       # Abstand Schuetze -> Kreatur (Reichweite bei 45 Grad ~70 m, mit Luft fuer Netzverzoegerung)
 EPS = 1e-6               # Rundung beim Aufsummieren von dt (9 x 0,1 < 0,9)
 G_GAP = 1.2              # zwei Waechter derselben Ruine beginnen ihre Schlaege mindestens so weit auseinander
 GRID_NG = 41             # Waechter: 41 x 41 Zellen a 2 m (+-41 m), damit der 40-m-Umkreis begehbar ist
@@ -80,7 +83,7 @@ class Creature:
         return R_HP if self.runner else (G_HP if self.guard else HP)
 
     def entry(self):
-        e = [self.i, round(self.x, 2), round(self.z, 2), round(self.yaw, 3), self.state, self.atk, self.hp]
+        e = [self.i, round(self.x, 2), round(self.z, 2), round(self.yaw, 3), self.state, self.atk, round(self.hp, 2)]
         if self.runner and self.atk in ("jump", "recover"):
             e += [round(self.lx, 2), round(self.lz, 2), round(self.jx, 2), round(self.jz, 2)]   # T150: Landepunkt und Startpunkt des Sprungs
         return e
@@ -438,6 +441,20 @@ class CreatureSim:
             if c.at >= RECOVER_S:
                 c.atk, c.at = "", 0.0
 
+    def arrow_hit(self, i, dmg, px, pz):
+        """T152: Pfeiltreffer des Schuetzen (px, pz = seine zuletzt gemeldete Position). Gleiche Antwort wie hit()."""
+        if isinstance(dmg, bool) or not isinstance(dmg, (int, float)) or dmg != dmg:
+            return {"ok": False, "reason": "Schaden ungueltig"}
+        dmg = float(dmg)
+        if not 0.5 <= dmg <= ARROW_MAX_DMG or abs(dmg * 2 - round(dmg * 2)) > 1e-6:
+            return {"ok": False, "reason": "Pfeilschaden muss 0,5..%.0f in halben Punkten sein" % ARROW_MAX_DMG}
+        if not isinstance(i, int) or isinstance(i, bool) or not 0 <= i < len(self.list):
+            return {"ok": False, "reason": "Kreatur gibt es nicht"}
+        c = self.list[i]
+        if px is None or _dist(px, pz, c.x, c.z) > ARROW_MAX_R:
+            return {"ok": False, "reason": "Pfeil: zu weit weg (%.0f m, hoechstens %.0f)" % (_dist(px, pz, c.x, c.z) if px is not None else -1, ARROW_MAX_R)}
+        return self._apply_hit(c, dmg, px, pz, knock=False)
+
     def hit(self, i, dmg, px, pz):
         """Treffer eines Spielers (px, pz = seine zuletzt gemeldete Position). {ok, reason, hp, killed, x, z}."""
         if not isinstance(i, int) or isinstance(i, bool) or not 0 <= i < len(self.list):
@@ -449,6 +466,11 @@ class CreatureSim:
             return {"ok": False, "reason": "schon erledigt"}
         if px is None or _dist(px, pz, c.x, c.z) > REACH_HIT:
             return {"ok": False, "reason": "zu weit weg (%.1f m, hoechstens %.1f)" % (_dist(px, pz, c.x, c.z) if px is not None else -1, REACH_HIT)}
+        return self._apply_hit(c, dmg, px, pz, knock=True)
+
+    def _apply_hit(self, c, dmg, px, pz, knock):
+        if c.state == "dead":
+            return {"ok": False, "reason": "schon erledigt"}
         if c.runner and c.atk != "recover" and c.state != "stun" and c.rng.random() < R_DODGE:
             return {"ok": True, "hp": c.hp, "killed": False, "dodged": True, "x": c.x, "z": c.z}   # T150: ausgewichen
         if c.guard:   # T151: ein Hieb weckt die ganze Gruppe; Stein: kein Rueckstoss
@@ -462,7 +484,7 @@ class CreatureSim:
             c.hp, c.state, c.atk, c.respawn = 0, "dead", "", RESPAWN_S
             return {"ok": True, "hp": 0, "killed": True, "x": c.x, "z": c.z}
         ang = math.atan2(c.z - pz, c.x - px) if _dist(px, pz, c.x, c.z) > 0.01 else c.yaw + math.pi
-        if not c.guard:
+        if knock and not c.guard:   # Pfeile stossen nicht zurueck
             c.walk(ang, KNOCKBACK, [])
         c.state, c.atk, c.t = "stun", "", STUN_S
         return {"ok": True, "hp": c.hp, "killed": False, "x": c.x, "z": c.z}

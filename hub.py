@@ -950,6 +950,10 @@ class Handler(socketserver.StreamRequestHandler):
             self.chit(c, msg)
         elif t == "guard_wake":
             self.guard_wake(c, msg)
+        elif t == "arrow":
+            self.arrow(c, msg)
+        elif t == "arrow_hit":
+            self.arrow_hit(c, msg)
         elif t in ("pony_init", "pfeed", "pmount", "pdismount", "phit"):
             self.pony_msg(c, t, msg)
         elif t == "ping":
@@ -970,6 +974,42 @@ class Handler(socketserver.StreamRequestHandler):
             w.broadcast(snap)
             sys.stderr.write("%s %s: %d Kreaturen von %s uebernommen\n" % (time.strftime("%H:%M:%S"), w.name, len(w.creatures.list), c.name))
             sys.stderr.flush()
+
+    ARROW_MAX_V = 36.0      # T152: Pfeiltempo hoechstens (voll gespannt 35 m/s)
+    ARROW_MIN_GAP = 0.25    # T152: so viele Sekunden mindestens zwischen zwei Schuessen eines Spielers (Spannen dauert ohnehin)
+
+    def arrow(self, c, msg):
+        """T152: Pfeilflug an alle in der Naehe weiterreichen (Startpunkt + Geschwindigkeit). Der Hub rechnet die Bahn nicht nach."""
+        vals = [msg.get(k) for k in ("x", "y", "z", "vx", "vy", "vz")]
+        if any(isinstance(v, bool) or not isinstance(v, (int, float)) or v != v or abs(v) > 1e6 for v in vals):
+            c.send({"t": "error", "reason": "arrow: Werte ungueltig"})
+            return
+        if math.sqrt(vals[3] ** 2 + vals[4] ** 2 + vals[5] ** 2) > self.ARROW_MAX_V:
+            c.send({"t": "error", "reason": "arrow: zu schnell"})
+            return
+        now = time.monotonic()
+        if now - getattr(c, "arrow_t", -1e9) < self.ARROW_MIN_GAP:
+            return
+        c.arrow_t = now
+        w = c.world
+        with w.lock:
+            w.send_near(vals[0], vals[2], {"t": "arrow", "by_id": c.id, "x": vals[0], "y": vals[1], "z": vals[2], "vx": vals[3], "vy": vals[4], "vz": vals[5]})
+
+    def arrow_hit(self, c, msg):
+        """T152: Treffer eines Pfeils (der Schuetze entscheidet); Antwort wie beim Hieb als chit an alle in der Naehe (arrow: true)."""
+        w = c.world
+        with w.lock:
+            if w.creatures is None:
+                c.send({"t": "chit", "ok": False, "reason": "keine Kreaturen"})
+                return
+            px = c.pos["x"] if c.pos else None
+            pz = c.pos["z"] if c.pos else None
+            res = w.creatures.arrow_hit(msg.get("i"), msg.get("dmg"), px, pz)
+            if not res["ok"]:
+                c.send({"t": "chit", "ok": False, "i": msg.get("i"), "reason": res["reason"]})
+                return
+            out = {"t": "chit", "ok": True, "arrow": True, "i": msg["i"], "hp": res["hp"], "killed": res["killed"], "dodged": bool(res.get("dodged", False)), "by_id": c.id, "x": round(res["x"], 2), "z": round(res["z"], 2)}
+            w.send_near(res["x"], res["z"], out)
 
     def guard_wake(self, c, msg):
         """T151: ein Client hat das Fundstueck einer Ruine genommen: deren Waechter erwachen (fuer alle). Nur ein Vermerk im Log, keine Antwort."""
