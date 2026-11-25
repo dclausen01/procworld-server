@@ -36,6 +36,12 @@ STAT_S = float(os.environ.get("PW_STAT_S", "10"))   # T135: Abstand der STAT-Zei
 PONY_SAVE_S = 30.0         # T134: Herden hoechstens alle 30 s in den Hub-Stand schreiben
 SIM_SPEED = float(os.environ.get("PW_SIM_SPEED", "1.0"))   # Pruefstand: Ponyzeit schneller laufen lassen (nur fuer Tests)
 CREATURE_TICK_S = 0.1      # T133: Kreaturen mit 10 Hz
+# T166: Beute je Art (gleiche Tabelle wie scripts/loot.gd), hoechstens LOOT_MAX liegend je Welt, Aufnehmen in LOOT_REACH m (mit Luft fuer Netzverzoegerung);
+# Raeucherwerk haelt Nachtkreaturen INCENSE_S s in INCENSE_R m fern.
+LOOT = {"": ("shadow_tooth", 1), "wolf": ("wolf_pelt", 1), "runner": ("stone_shard", 2), "guard": ("old_coin", 1), "giant": ("rock_heart", 1)}
+LOOT_MAX = 20
+LOOT_REACH = 4.0
+INCENSE_S, INCENSE_R = 60.0, 12.0
 SUN_TILT = 0.35            # wie TimeOfDay im Spiel (T133: Nacht fuer die Kreaturen)
 SUN_DAY_SHIFT = 0.0
 POS_TICK_S = 0.05          # gebuendelte Weitergabe (20 Hz), Clients senden ~10 Hz
@@ -148,6 +154,9 @@ class HubWorld:
         self.n_out = 0
         self.stat_t = time.monotonic()
         self.creatures = None    # T133: CreatureSim, erst nach creature_init eines Clients (der Hub kennt das Gelaende nicht)
+        self.loot = {}           # T166: liegende Beute: id -> {item, n, x, z, i}; hoechstens LOOT_MAX, die aelteste faellt weg
+        self.loot_seq = 0
+        self.incense = {}        # T166: uid -> (x, z, Zeitpunkt des Setzens, monotonic): haelt Nachtkreaturen INCENSE_S s in INCENSE_R m fern
         self.ponies = None       # T134: PonySim (Herden), aus dem Hub-Stand oder nach pony_init eines Clients
         self.pony_last = time.monotonic()
         self.pony_saved = time.monotonic()
@@ -614,6 +623,17 @@ class HubWorld:
     # --- Kreaturen (T133) ---
     NEAR_R = 150.0   # Kreaturenmeldungen gehen nur an Spieler in diesem Abstand
 
+    def drop_loot(self, i, x, z):
+        """T166: Beute der erlegten Kreatur i an (x, z) anlegen (Art -> Beute wie im Client). Gibt die Kennung (Text) fuer die Todesmeldung."""
+        c = self.creatures.list[i]
+        item, n = LOOT[c.kind()]
+        self.loot_seq += 1
+        lid = "h%d" % self.loot_seq
+        self.loot[lid] = {"item": item, "n": n, "x": float(x), "z": float(z), "i": int(i)}
+        while len(self.loot) > LOOT_MAX:
+            self.loot.pop(next(iter(self.loot)))   # die aelteste verschwindet
+        return lid
+
     def send_near(self, x, z, msg):
         for c in list(self.clients.values()):
             if c.pos is not None and math.hypot(c.pos["x"] - x, c.pos["z"] - z) <= self.NEAR_R:
@@ -638,7 +658,8 @@ class HubWorld:
         self.creature_last = now
         players = [{"id": c.id, "x": c.pos["x"], "z": c.pos["z"], "yaw": c.pos.get("yaw", 0.0), "sh": c.pos.get("sh", False), "dw": bool(c.pos.get("dw", False))} for c in self.clients.values() if c.pos is not None]   # T153: dw = im tiefen Wasser
         lights = [(c.pos["x"], c.pos["z"], c.pos.get("lr", 0.0)) for c in self.clients.values() if c.pos is not None and c.pos.get("lr", 0.0) > 0.0]
-        entries, events = self.creatures.tick(dt, players, self.is_night(), lights)
+        repel = [(x, z, INCENSE_R) for x, z, t0 in self.incense.values() if now - t0 < INCENSE_S]   # T166: Raeucherwerk
+        entries, events = self.creatures.tick(dt, players, self.is_night(), lights, repel)
         for kind, i, pid in events:
             tgt = self.clients.get(pid)
             if kind == "cdamage" and tgt is not None:
@@ -956,6 +977,8 @@ class Handler(socketserver.StreamRequestHandler):
             self.guard_wake(c, msg)
         elif t == "arrow":
             self.arrow(c, msg)
+        elif t == "loot_take":
+            self.loot_take(c, msg)
         elif t == "arrow_hit":
             self.arrow_hit(c, msg)
         elif t in ("pony_init", "pfeed", "pmount", "pdismount", "phit"):
@@ -1016,7 +1039,26 @@ class Handler(socketserver.StreamRequestHandler):
                 c.send({"t": "chit", "ok": False, "i": msg.get("i"), "reason": res["reason"]})
                 return
             out = {"t": "chit", "ok": True, "arrow": True, "i": msg["i"], "hp": res["hp"], "killed": res["killed"], "dodged": bool(res.get("dodged", False)), "by_id": c.id, "x": round(res["x"], 2), "z": round(res["z"], 2)}
+            if res["killed"]:
+                out["loot"] = w.drop_loot(msg["i"], res["x"], res["z"])   # T166
             w.send_near(res["x"], res["z"], out)
+
+    def loot_take(self, c, msg):
+        """T166: Beute aufnehmen. Nur einer bekommt sie: Antwort an den Nehmenden (ok + item/n oder "schon genommen"), Wegfall an alle in der Naehe."""
+        w = c.world
+        with w.lock:
+            lid = str(msg.get("id", ""))[:32]
+            e = w.loot.pop(lid, None)
+            if e is None:
+                c.send({"t": "loot", "ok": False, "id": lid, "reason": "schon genommen"})
+                return
+            if c.pos is None or math.hypot(c.pos["x"] - e["x"], c.pos["z"] - e["z"]) > LOOT_REACH:
+                w.loot[lid] = e
+                c.send({"t": "loot", "ok": False, "id": lid, "reason": "zu weit weg"})
+                return
+            c.send({"t": "loot", "ok": True, "id": lid, "item": e["item"], "n": e["n"]})
+            w.send_near(e["x"], e["z"], {"t": "loot_gone", "id": lid, "by_id": c.id})
+            w.vote_log("BEUTE %s nimmt %s x%d" % (c.name, e["item"], e["n"]))
 
     def guard_wake(self, c, msg):
         """T151: ein Client hat das Fundstueck einer Ruine genommen: deren Waechter erwachen (fuer alle). Nur ein Vermerk im Log, keine Antwort."""
@@ -1038,6 +1080,8 @@ class Handler(socketserver.StreamRequestHandler):
                 c.send({"t": "chit", "ok": False, "i": msg.get("i"), "reason": res["reason"]})
                 return
             out = {"t": "chit", "ok": True, "i": msg["i"], "hp": res["hp"], "killed": res["killed"], "dodged": bool(res.get("dodged", False)), "by_id": c.id, "x": round(res["x"], 2), "z": round(res["z"], 2)}
+            if res["killed"]:
+                out["loot"] = w.drop_loot(msg["i"], res["x"], res["z"])   # T166
             w.send_near(res["x"], res["z"], out)
 
     # --- Ponys (T134) ---
@@ -1095,6 +1139,9 @@ class Handler(socketserver.StreamRequestHandler):
                 return
             for ev in res["events"]:
                 w.broadcast(ev)
+                pc = ev.get("piece") or {}
+                if ev.get("op") in ("place", "replace") and pc.get("id") == "incense":   # T166: Raeucherwerk brennt ab jetzt INCENSE_S s
+                    w.incense[int(pc["uid"])] = (float(pc["pos"][0]), float(pc["pos"][2]), time.monotonic())
             w.pending.append({"by": c.by, "by_id": c.id, "msg": dict(msg), "uid": res.get("uid")})
             w.schedule_save()
 

@@ -270,7 +270,7 @@ class CreatureSim:
     def snapshot(self):
         return [c.entry() for c in self.list]
 
-    def tick(self, dt, players, night, lights):
+    def tick(self, dt, players, night, lights, repel=()):
         """Einen Schritt. players: [{id, x, z}], night: bool, lights: [(x, z, r)]. Gibt (aktive Eintraege, Ereignisse [(art, i, spieler_id)])."""
         events = []
         out = []
@@ -304,7 +304,8 @@ class CreatureSim:
                     c.state, c.atk, c.scent, c.x, c.z = "hidden", "", -1.0, c.hx, c.hz
                     out.append(c.entry())
                 continue
-            self._step(c, dt, near, night, sight, lights, events)
+            # T166: Raeucherwerk wirkt wie Licht, aber nur auf Nachtkreaturen
+            self._step(c, dt, near, night, sight, lights + list(repel) if not (c.runner or c.wolf) else lights, events)
             out.append(c.entry())
         return out, events
 
