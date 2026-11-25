@@ -71,7 +71,7 @@ def wait_state(p, i, states, timeout):
 
 
 D = Path(tempfile.mkdtemp())
-env = dict(os.environ, PW_BIND="127.0.0.1", PW_HUB_PORT=str(PORT), PW_DATA=str(D), WORLD_testwelt="test")
+env = dict(os.environ, PW_BIND="127.0.0.1", PW_HUB_PORT=str(PORT), PW_DATA=str(D), WORLD_testwelt="test", PW_DODGE="0")   # T161: Ausweichen aus (Treffer sicher)
 hub = subprocess.Popen([sys.executable, str(HERE / "hub.py")], env=env, stderr=open(D / "hub.log", "a"))
 try:
     wait_listening(PORT)

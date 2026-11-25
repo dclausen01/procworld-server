@@ -3,6 +3,7 @@ und ein Begehbarkeitsraster (2-m-Zellen um die Heimat, aus Wasser/Gefaelle/Ruine
 Simuliert wird eine Kreatur NUR, solange ein Spieler in ACTIVE_R (m) um ihre Heimat ist; sonst steht sie still und kostet nichts (nur die Wiederbelebung laeuft
 mit der Uhr weiter). Treffer prueft der Hub (Reichweite, Schaden); Schaden an Spielern meldet er dem getroffenen Client (cdamage), der Lebenspunkte bleiben lokal."""
 import math
+import os
 import random
 
 REVIER_R = 18.0
@@ -55,6 +56,15 @@ ARROW_MAX_R = 90.0       # Abstand Schuetze -> Kreatur (Reichweite bei 45 Grad ~
 EPS = 1e-6               # Rundung beim Aufsummieren von dt (9 x 0,1 < 0,9)
 G_GAP = 1.2              # zwei Waechter derselben Ruine beginnen ihre Schlaege mindestens so weit auseinander
 GRID_NG = 41             # Waechter: 41 x 41 Zellen a 2 m (+-41 m), damit der 40-m-Umkreis begehbar ist
+# T161: Ausweichen vor Pfeilen je Art (nur wer den Schuetzen sieht: nicht dormant/hidden/stun/tot, Steinlaeufer nicht in der Erholung, Schuetze in
+# Sichtweite oder schon in Verfolgung), Seitschritt DODGE_STEP m. PW_DODGE (Umgebung) skaliert alle Chancen (0 = aus, fuer Pruefstaende).
+ARROW_DODGE = {"": 0.25, "runner": 0.33, "guard": 0.25, "wolf": 0.45, "giant": 0.0}
+DODGE_SEE = {"": SIGHT_NIGHT, "runner": R_SIGHT_NIGHT, "guard": G_AGGRO_R, "wolf": W_SIGHT, "giant": GI_SCENT}
+DODGE_STEP = 0.8
+DODGE_SCALE = float(os.environ.get("PW_DODGE", "1"))
+# T161: Felswurf des Riesen (aus mehr als TH_MIN bis TH_MAX m getroffen): Ziel = Ort des Schuetzen, Einschlag nach TH_WARN_S auf alle naeher als TH_R,
+# hoechstens ein Wurf je TH_CD s. Der Schaden (2 Herzen x Variante) rechnet der getroffene Client (cdamage mit rock).
+TH_MIN, TH_MAX, TH_R, TH_WARN_S, TH_CD = 12.0, 30.0, 2.5, 1.2, 4.0
 
 
 def _dist(ax, az, bx, bz):
@@ -80,6 +90,9 @@ class Creature:
         self.site = str(d.get("site", "")) if self.guard else ""
         self.gx, self.gz = float(d.get("gx", self.hx)), float(d.get("gz", self.hz))
         self.flat_t = 0.0
+        self.thx = self.thz = 0.0
+        self.th_next = -1e9      # T161: fruehester naechster Wurf (Simulationsuhr)
+        self.dbag = []           # T161: Beutel der Ausweich-Lose
         self.due = 0.0           # T151: vorgesehener Zeitpunkt des naechsten Schlags (Simulationsuhr)
         self.lx = self.lz = self.jx = self.jz = 0.0
         self.state = "rest"      # rest | patrol | chase | stun | dead
@@ -93,6 +106,17 @@ class Creature:
         self.respawn = 0.0
         self.active = False
         self.rng = random.Random(seed * 1000003 + i)
+
+    def kind(self):
+        return "runner" if self.runner else ("guard" if self.guard else ("wolf" if self.wolf else ("giant" if self.giant else "")))
+
+    def sees(self, px, pz):
+        """T161: sieht die Kreatur den Schuetzen an (px, pz)?"""
+        if self.state in ("dead", "hidden", "dormant", "stun") or px is None:
+            return False
+        if self.runner and self.atk == "recover":
+            return False
+        return self.state == "chase" or _dist(px, pz, self.x, self.z) <= DODGE_SEE[self.kind()]
 
     def max_hp(self):
         if self.runner:
@@ -109,7 +133,9 @@ class Creature:
 
     def entry(self):
         e = [self.i, round(self.x, 2), round(self.z, 2), round(self.yaw, 3), self.state, self.atk, round(self.hp, 2)]
-        if self.runner and self.atk in ("jump", "recover"):
+        if self.giant and self.atk == "throw":
+            e += [round(self.thx, 2), round(self.thz, 2)]   # T161: Ziel des Felswurfs
+        elif self.runner and self.atk in ("jump", "recover"):
             e += [round(self.lx, 2), round(self.lz, 2), round(self.jx, 2), round(self.jz, 2)]   # T150: Landepunkt und Startpunkt des Sprungs
         return e
 
@@ -541,7 +567,14 @@ class CreatureSim:
             return
         if c.atk:
             c.at += dt
-            if c.atk == "windup":
+            if c.atk == "throw":   # T161: Einschlag am Ziel am Ende der Vorwarnung, auf alle naeher als TH_R
+                c.yaw = math.atan2(c.thz - c.z, c.thx - c.x)
+                if c.at >= TH_WARN_S - EPS:
+                    for p in near:
+                        if _dist(p["x"], p["z"], c.thx, c.thz) < TH_R:
+                            events.append(("crock", c.i, p["id"]))
+                    c.atk, c.at = "recover", 0.0
+            elif c.atk == "windup":
                 if c.at >= GI_WARN_S - EPS:
                     for p in near:
                         if _dist(p["x"], p["z"], c.x, c.z) <= GI_SLAM_R:
@@ -603,7 +636,7 @@ class CreatureSim:
         c = self.list[i]
         if px is None or _dist(px, pz, c.x, c.z) > ARROW_MAX_R:
             return {"ok": False, "reason": "Pfeil: zu weit weg (%.0f m, hoechstens %.0f)" % (_dist(px, pz, c.x, c.z) if px is not None else -1, ARROW_MAX_R)}
-        return self._apply_hit(c, dmg, px, pz, knock=False)
+        return self._apply_hit(c, dmg, px, pz, knock=False, arrow=True)
 
     def hit(self, i, dmg, px, pz):
         """Treffer eines Spielers (px, pz = seine zuletzt gemeldete Position). {ok, reason, hp, killed, x, z}."""
@@ -618,12 +651,44 @@ class CreatureSim:
             return {"ok": False, "reason": "zu weit weg (%.1f m, hoechstens %.1f)" % (_dist(px, pz, c.x, c.z) if px is not None else -1, REACH_HIT)}
         return self._apply_hit(c, dmg, px, pz, knock=True)
 
-    def _apply_hit(self, c, dmg, px, pz, knock):
+    @staticmethod
+    def _dodge_roll(c):
+        """T161: Ausweichen aus einem gemischten Beutel von 100 Losen je Kreatur (Anteil = Tabelle): je 100 Pfeile genau die Quote. Mit PW_DODGE != 1
+        (Pruefstaende) ein einfacher Wurf mit der skalierten Chance."""
+        p = ARROW_DODGE[c.kind()]
+        if DODGE_SCALE != 1.0:
+            return c.rng.random() < p * DODGE_SCALE
+        if not c.dbag:
+            n = round(p * 100)
+            c.dbag = [k < n for k in range(100)]
+            c.rng.shuffle(c.dbag)
+        return c.dbag.pop()
+
+    def _dodge_step(self, c, px, pz):
+        """T161: Seitschritt quer zur Schussrichtung (Seite zufaellig, sonst die andere); False, wenn beide versperrt sind."""
+        tx, tz = c.x - px, c.z - pz
+        n = math.hypot(tx, tz)
+        sx, sz = (-tz / n, tx / n) if n > 0.01 else (1.0, 0.0)
+        s = 1.0 if c.rng.random() < 0.5 else -1.0
+        here_ok = c.walkable(c.x, c.z)
+        for k in (s, -s):
+            ang = math.atan2(sz * k, sx * k)
+            nx, nz = c.x + math.cos(ang) * DODGE_STEP, c.z + math.sin(ang) * DODGE_STEP
+            # das 2-m-Raster ist an Ruinen groeber als der Schritt: wer schon in einer gesperrten Zelle steht, darf seitwaerts (sonst saesse er fest)
+            if c.walkable(nx, nz) or (not here_ok and c.cell(nx, nz) == "0" and _dist(nx, nz, c.hx, c.hz) <= REVIER_R + 30.0):
+                c.x, c.z = nx, nz
+                return True
+        return False
+
+    def _apply_hit(self, c, dmg, px, pz, knock, arrow=False):
         if c.state == "dead":
             return {"ok": False, "reason": "schon erledigt"}
         if c.state == "hidden":
             return {"ok": False, "reason": "nicht zu sehen"}   # T153: Wolf bei Tag
-        if c.runner and c.atk != "recover" and c.state != "stun" and c.rng.random() < R_DODGE:
+        if arrow and c.sees(px, pz) and self._dodge_roll(c) and self._dodge_step(c, px, pz):
+            return {"ok": True, "hp": c.hp, "killed": False, "dodged": True, "x": c.x, "z": c.z}   # T161: einem Pfeil ausgewichen
+        throw = arrow and c.giant and c.atk != "throw" and TH_MIN < _dist(px, pz, c.x, c.z) <= TH_MAX and self.clock >= c.th_next - EPS
+        if not arrow and c.runner and c.atk != "recover" and c.state != "stun" and c.rng.random() < R_DODGE:
             return {"ok": True, "hp": c.hp, "killed": False, "dodged": True, "x": c.x, "z": c.z}   # T150: ausgewichen
         if c.guard:   # T151: ein Hieb weckt die ganze Gruppe; Stein: kein Rueckstoss
             g = self.groups[c.site]
@@ -639,5 +704,10 @@ class CreatureSim:
         if knock and not c.guard and not c.giant:   # Pfeile stossen nicht zurueck; T153: der Riese wankt nicht
             c.walk(ang, KNOCKBACK, [])
         c.hp = round(c.hp, 2)   # T154: Kommazahlen (4,2 - 3) ohne Rundungsrest
-        c.state, c.atk, c.t = "stun", "", STUN_S
+        if throw:   # T161: Felswurf auf den Schuetzen
+            c.state, c.atk, c.at, c.thx, c.thz, c.th_next = "chase", "throw", 0.0, float(px), float(pz), self.clock + TH_CD
+        elif c.giant and c.atk == "throw":
+            pass   # ein Treffer unterbricht den Wurf nicht
+        else:
+            c.state, c.atk, c.t = "stun", "", STUN_S
         return {"ok": True, "hp": c.hp, "killed": False, "x": c.x, "z": c.z}
