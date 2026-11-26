@@ -55,6 +55,8 @@ SEASON_NAMES = ["Fruehling", "Sommer", "Herbst", "Winter"]
 WEATHER_NAMES = {"clear": "klar", "overcast": "bedeckt", "rain": "Regen", "snow": "Schnee", "free": "frei (folgt der Zeit)"}
 COLORS = ["#e6194b", "#3cb44b", "#4363d8", "#f58231", "#911eb4", "#46f0f0", "#f032e6", "#bcf60c"]
 STATES = ("walk", "swim", "sit", "climb", "boat", "glide", "ride")
+SEG_GROUP_R = 30.0     # T174 Etappe 3: Ueberfahrt - alle im Boot oder hoechstens so weit vom Antragsteller
+SEG_COMBAT_R = 30.0    # ... und keine jagende Kreatur so nah an einem Spieler
 
 
 def load_modules(path):
@@ -153,6 +155,7 @@ class HubWorld:
         self.n_in = 0            # T135: Nachrichten ein/aus seit dem letzten STAT-Eintrag im Log
         self.n_out = 0
         self.stat_t = time.monotonic()
+        self.group_segment = [0, 0]   # T174 Etappe 3: Segment der Gruppe (nur zur Anzeige im Log; der Hub teilt nur die Heimat)
         self.creatures = None    # T133: CreatureSim, erst nach creature_init eines Clients (der Hub kennt das Gelaende nicht)
         self.loot = {}           # T166: liegende Beute: id -> {item, n, x, z, i}; hoechstens LOOT_MAX, die aelteste faellt weg
         self.loot_seq = 0
@@ -636,7 +639,7 @@ class HubWorld:
 
     def send_near(self, x, z, msg):
         for c in list(self.clients.values()):
-            if c.pos is not None and math.hypot(c.pos["x"] - x, c.pos["z"] - z) <= self.NEAR_R:
+            if c.pos is not None and c.pos.get("home", True) and math.hypot(c.pos["x"] - x, c.pos["z"] - z) <= self.NEAR_R:   # T174: nur Heimat
                 c.send(msg)
 
     def is_night(self):
@@ -656,8 +659,9 @@ class HubWorld:
         if self.creatures is None or dt < CREATURE_TICK_S:
             return
         self.creature_last = now
-        players = [{"id": c.id, "x": c.pos["x"], "z": c.pos["z"], "yaw": c.pos.get("yaw", 0.0), "sh": c.pos.get("sh", False), "dw": bool(c.pos.get("dw", False))} for c in self.clients.values() if c.pos is not None]   # T153: dw = im tiefen Wasser
-        lights = [(c.pos["x"], c.pos["z"], c.pos.get("lr", 0.0)) for c in self.clients.values() if c.pos is not None and c.pos.get("lr", 0.0) > 0.0]
+        home = [c for c in self.clients.values() if c.pos is not None and c.pos.get("home", True)]   # T174 Etappe 3: nur Spieler in der Heimat
+        players = [{"id": c.id, "x": c.pos["x"], "z": c.pos["z"], "yaw": c.pos.get("yaw", 0.0), "sh": c.pos.get("sh", False), "dw": bool(c.pos.get("dw", False))} for c in home]   # T153: dw = im tiefen Wasser
+        lights = [(c.pos["x"], c.pos["z"], c.pos.get("lr", 0.0)) for c in home if c.pos.get("lr", 0.0) > 0.0]
         repel = [(x, z, INCENSE_R) for x, z, t0 in self.incense.values() if now - t0 < INCENSE_S]   # T166: Raeucherwerk
         entries, events = self.creatures.tick(dt, players, self.is_night(), lights, repel)
         for kind, i, pid in events:
@@ -671,9 +675,7 @@ class HubWorld:
             elif kind == "cblock" and tgt is not None:
                 self.vote_log("SCHILD %s blockt Kreatur %d (kein Schaden)" % (tgt.name, i))
         if entries:
-            for c in list(self.clients.values()):
-                if c.pos is None:
-                    continue
+            for c in home:   # T174 Etappe 3: Kreaturen der Heimat nur an Spieler in der Heimat
                 mine = [e for e in entries if math.hypot(c.pos["x"] - e[1], c.pos["z"] - e[2]) <= self.NEAR_R]
                 if mine:
                     c.send({"t": "creatures", "list": mine})
@@ -700,11 +702,11 @@ class HubWorld:
         if dt < CREATURE_TICK_S:
             return
         self.pony_last = now
-        players = [{"id": c.id, "x": c.pos["x"], "z": c.pos["z"], "speed": c.pos.get("speed", 0.0)} for c in self.clients.values() if c.pos is not None]
+        players = [{"id": c.id, "x": c.pos["x"], "z": c.pos["z"], "speed": c.pos.get("speed", 0.0)} for c in self.clients.values() if c.pos is not None and c.pos.get("home", True)]   # T174 Etappe 3
         entries = self.ponies.tick(dt * SIM_SPEED, players)
         if entries:
             for c in list(self.clients.values()):
-                if c.pos is None:
+                if c.pos is None or not c.pos.get("home", True):
                     continue
                 mine = [e for e in entries if math.hypot(c.pos["x"] - e[1], c.pos["z"] - e[2]) <= self.NEAR_R]
                 if mine:
@@ -950,6 +952,8 @@ class Handler(socketserver.StreamRequestHandler):
             sh = msg.get("sh") is True   # T149: Schild oben (nur der Zustand; die Entscheidung trifft der Hub)
             pos["sh"] = sh
             pos["dw"] = msg.get("dw") is True   # T153: Spieler im tiefen Wasser (>= 1,5 m; der Hub kennt kein Gelaende): verwischt die Spur des Wolfs
+            seg = msg.get("seg", [0, 0])   # T174 Etappe 3: Segment des Spielers; Positionen sind lokal darin, der Hub simuliert nur die Heimat
+            pos["home"] = not (isinstance(seg, list) and len(seg) == 2 and seg != [0, 0])
             if c.pos is None or c.pos.get("sh", False) != sh:
                 w.vote_log("SCHILD %s %s" % (c.name, "hebt das Schild" if sh else "senkt das Schild"))
             c.pos = pos
@@ -983,10 +987,40 @@ class Handler(socketserver.StreamRequestHandler):
             self.arrow_hit(c, msg)
         elif t in ("pony_init", "pfeed", "pmount", "pdismount", "phit"):
             self.pony_msg(c, t, msg)
+        elif t == "seg_req":
+            self.seg_req(c, msg)
         elif t == "ping":
             c.send({"t": "pong", "ts": msg.get("ts")})
         else:
             c.send({"t": "error", "reason": "Unbekannter Typ"})
+
+    # --- T174 Etappe 3: Ueberfahrt in einen anderen Archipel nur mit der ganzen Gruppe ---
+    def seg_req(self, c, msg):
+        """Ein Client steht am Wechselpunkt (400 m jenseits der Mitte). Erlaubt, wenn jeder andere verbundene Spieler im Boot sitzt oder hoechstens
+        SEG_GROUP_R m vom Antragsteller entfernt ist und niemand im Kampf ist (eine Kreatur jagt in SEG_COMBAT_R m um ihn). Dann geht der Wechsel an alle
+        (seg_switch); sonst nur an den Antragsteller seg_denied mit den Namen. Der Hub haelt nur die Heimat (0, 0); in anderen Segmenten spielen die Clients lokal."""
+        w = c.world
+        to = msg.get("to")
+        if not (isinstance(to, list) and len(to) == 2 and all(isinstance(v, int) and not isinstance(v, bool) and -2 <= v <= 2 for v in to)):
+            raise ValueError("to")
+        me = c.pos
+        apart, fight = [], []
+        for o in list(w.clients.values()):
+            p = o.pos
+            if o is not c:
+                near = p is not None and me is not None and math.hypot(p["x"] - me["x"], p["z"] - me["z"]) <= SEG_GROUP_R
+                if not (near or (p is not None and p.get("st") == "boat")):
+                    apart.append(o.name)
+            if p is not None and w.creatures is not None and any(k.state == "chase" and math.hypot(k.x - p["x"], k.z - p["z"]) <= SEG_COMBAT_R for k in w.creatures.list):
+                fight.append(o.name)
+        if apart or fight:
+            w.vote_log("UEBERFAHRT %s nach %d/%d abgelehnt - nicht an Bord: %s; im Kampf: %s" % (c.name, to[0], to[1], ", ".join(apart) or "-", ", ".join(fight) or "-"))
+            c.send({"t": "seg_denied", "to": to, "apart": apart, "fight": fight})
+            return
+        w.group_segment = to
+        w.vote_log("UEBERFAHRT %s nach %d/%d mit allen (%d Spieler)" % (c.name, to[0], to[1], len(w.clients)))
+        frm = msg.get("from", [0, 0])   # Ausgangssegment: ein Client wechselt nur, wenn er noch dort steht (verspaetete Doppel-Genehmigung)
+        w.broadcast({"t": "seg_switch", "to": to, "from": frm if isinstance(frm, list) and len(frm) == 2 else [0, 0], "by": c.name})
 
     # --- Kreaturen (T133) ---
     def creature_init(self, c, msg):
