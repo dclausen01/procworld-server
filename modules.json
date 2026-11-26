@@ -512,7 +512,8 @@
 			"produces": false,
 			"replaces": [
 				"wall",
-				"stonewall"
+				"stonewall",
+				"timberwall"
 			],
 			"shape": "box",
 			"vehicle": false

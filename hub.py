@@ -315,6 +315,10 @@ class HubWorld:
                 if any(p.get("cell") == cell and p is not old for p in pieces):
                     return refuse("Zelle ist schon belegt")
                 new = {"uid": 0, "id": mid, "pos": old["pos"], "rot": old["rot"], "cell": cell, "by": by, **extra}
+                if mid in ("door", "doorleaf"):   # T179: Rahmen in der Art der ersetzten Wand; das Tuerblatt erbt sie vom Rahmen
+                    frame = old["id"] if old["id"] in ("stonewall", "timberwall") else (old.get("frame", "") if old["id"] in ("door", "doorleaf") else "")
+                    if frame:
+                        new["frame"] = frame
                 rest = [p for p in pieces if p is not old]
                 if mod["needs"] == "wall_below" and not wall_below(mods, new, rest):
                     return refuse("Statik: %s braucht Waende darunter" % mid)
