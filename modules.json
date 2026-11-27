@@ -2040,7 +2040,9 @@
 			"produces": false,
 			"replaces": [
 				"wall",
-				"stonewall"
+				"stonewall",
+				"timberwall",
+				"towerwall"
 			],
 			"shape": "box",
 			"vehicle": false
