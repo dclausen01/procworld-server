@@ -147,7 +147,7 @@ try:
     fw = W()
     fw.creatures = csm.CreatureSim([{"hx": 0.0, "hz": 0.0, "x": 0.0, "z": 0.0}])
     fw.loot, fw.loot_seq = {}, 0
-    ids = [hubmod.HubWorld.drop_loot(fw, 0, float(k), 0.0) for k in range(21)]
+    ids = [hubmod.Seg.drop_loot(fw, 0, float(k), 0.0) for k in range(21)]
     print("METRIC hoechstens 20: nach 21 Toten liegen %d, die aelteste (%s) ist weg: %s" % (len(fw.loot), ids[0], ids[0] not in fw.loot))
     check("T166 hoechstens 20 liegen, die aelteste verschwindet", len(fw.loot) == 20 and ids[0] not in fw.loot and ids[-1] in fw.loot, "%d" % len(fw.loot))
 

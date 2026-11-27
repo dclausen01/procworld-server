@@ -67,6 +67,9 @@ DODGE_SCALE = float(os.environ.get("PW_DODGE", "1"))
 TH_MIN, TH_MAX, TH_R, TH_WARN_S, TH_CD = 12.0, 30.0, 2.5, 1.2, 4.0
 
 
+SAVED_KEYS = ("x", "z", "yaw", "hp", "st", "respawn", "awake")   # T188a: laufender Zustand (nicht Teil der Grunddaten)
+
+
 def _dist(ax, az, bx, bz):
     return math.hypot(ax - bx, az - bz)
 
@@ -106,6 +109,25 @@ class Creature:
         self.respawn = 0.0
         self.active = False
         self.rng = random.Random(seed * 1000003 + i)
+        self.src = {k: v for k, v in d.items() if k not in SAVED_KEYS}   # T188a: Grunddaten (Heimat, Raster, Art) fuer den Hub-Stand
+        if "hp" in d:   # T188a: gespeicherter Lebensstand (Hub-Neustart)
+            hp = d.get("hp")
+            if isinstance(hp, (int, float)) and not isinstance(hp, bool) and 0 <= hp <= self.max_hp():
+                self.hp = round(float(hp), 2)
+            if d.get("st") == "dead":
+                rs = d.get("respawn", RESPAWN_S)
+                self.state, self.hp = "dead", 0
+                self.respawn = float(rs) if isinstance(rs, (int, float)) and not isinstance(rs, bool) and 0 <= rs <= RESPAWN_S else RESPAWN_S
+
+    def saved(self):
+        """T188a: Eintrag fuer den Hub-Stand: Grunddaten + Ort, Lebenspunkte, tot (mit Restzeit bis zur Wiederkehr), Waechter wach."""
+        d = dict(self.src)
+        d.update({"x": round(self.x, 2), "z": round(self.z, 2), "yaw": round(self.yaw, 3), "hp": round(float(self.hp), 2)})
+        if self.state == "dead":
+            d["st"], d["respawn"] = "dead", round(self.respawn, 1)
+        if self.guard:
+            d["awake"] = self.state != "dormant"
+        return d
 
     def kind(self):
         return "runner" if self.runner else ("guard" if self.guard else ("wolf" if self.wolf else ("giant" if self.giant else "")))
@@ -269,6 +291,10 @@ class CreatureSim:
 
     def snapshot(self):
         return [c.entry() for c in self.list]
+
+    def to_saved(self):
+        """T188a: ganzer Stand fuer save.json (CreatureSim(to_saved()) stellt ihn wieder her: Lebenspunkte, Tote, wache Waechter)."""
+        return [c.saved() for c in self.list]
 
     def tick(self, dt, players, night, lights, repel=()):
         """Einen Schritt. players: [{id, x, z}], night: bool, lights: [(x, z, r)]. Gibt (aktive Eintraege, Ereignisse [(art, i, spieler_id)])."""

@@ -4,7 +4,11 @@
 Nur Python-Standardbibliothek. Konfiguration wie server.py (.env / Umgebung):
   PW_BIND, PW_HUB_PORT (8766), PW_DATA, WORLD_<name>=<passwort>
 Der Hub ist Autoritaet ueber die Module und schreibt data/<welt>/save.json im Format von Stufe 1 fort.
-Inventar, Kreaturen usw. bleiben bei den Clients. Siehe docs/multiplayer-stufe2.md im Spielrepo.
+T188a: Zustand JE SEGMENT (Archipel "i_j"): Module, Ponys, Kreaturen (mit Lebenspunkten), Beute, Raeucherwerk. Die Heimat "0_0" steht wie bisher
+oben im Stand (builder, ponies), alle anderen Segmente unter state["hub_segments"][key] (dort auch Kreaturen und Beute der Heimat). Jeder Client
+ist in genau einem Segment (join/seg_enter/pos "seg"); Positionen, Kaempfe, Bauten und Herden gehen nur an Spieler desselben Segments.
+Simuliert wird nur ein Segment mit Spielern; die anderen ruhen (Stand bleibt im Speicher und in save.json).
+Inventar usw. bleiben bei den Clients. Siehe docs/multiplayer-stufe2.md im Spielrepo.
 """
 import hashlib
 import os
@@ -55,6 +59,8 @@ SEASON_NAMES = ["Fruehling", "Sommer", "Herbst", "Winter"]
 WEATHER_NAMES = {"clear": "klar", "overcast": "bedeckt", "rain": "Regen", "snow": "Schnee", "free": "frei (folgt der Zeit)"}
 COLORS = ["#e6194b", "#3cb44b", "#4363d8", "#f58231", "#911eb4", "#46f0f0", "#f032e6", "#bcf60c"]
 STATES = ("walk", "swim", "sit", "climb", "boat", "glide", "ride")
+HOME = "0_0"           # T188a: Heimatsegment
+SEG_MAX = 1000         # T188a: Segmentkoordinaten |i|, |j| hoechstens so gross (beliebig erweiterbar, aber begrenzt gegen Unsinn)
 SEG_GROUP_R = 30.0     # T174 Etappe 3: Ueberfahrt - alle im Boot oder hoechstens so weit vom Antragsteller
 SEG_COMBAT_R = 30.0    # ... und keine jagende Kreatur so nah an einem Spieler
 
@@ -132,10 +138,206 @@ def skeleton(seed, gen):
             "funde": [], "quest": {}}
 
 
+def seg_key(v, default=HOME):
+    """T188a: [i, j] -> "i_j" (wie Segments.key_of im Spiel). None -> default (aeltere Clients: Heimat). Ungueltig -> ValueError."""
+    if v is None:
+        return default
+    if isinstance(v, list) and len(v) == 2 and all(isinstance(q, (int, float)) and not isinstance(q, bool) and q == int(q) and abs(q) <= SEG_MAX for q in v):
+        return "%d_%d" % (int(v[0]), int(v[1]))
+    raise ValueError("seg muss [i, j] sein")
+
+
+def seg_ij(key):
+    i, j = key.split("_")
+    return [int(i), int(j)]
+
+
 def num(v, lo=-1e7, hi=1e7):
     if isinstance(v, bool) or not isinstance(v, (int, float)) or v != v or not (lo <= v <= hi):
         raise ValueError("Zahl ausserhalb des Bereichs")
     return float(v)
+
+
+class Seg:
+    """T188a: Zustand eines Segments im Hub. Module liegen im Spielstand (Heimat: state["builder"], sonst hub_segments[key]["builder"]);
+    Kreaturen, Ponys, Beute als Simulation im Speicher, beim Speichern in den Spielstand geschrieben (write)."""
+    NEAR_R = 150.0   # Kreaturenmeldungen gehen nur an Spieler in diesem Abstand
+
+    def __init__(self, w, key):
+        self.w = w
+        self.key = key
+        self.creatures = None    # T133: CreatureSim, erst nach creature_init eines Clients (der Hub kennt das Gelaende nicht) oder aus dem Stand
+        self.ponies = None       # T134: PonySim (Herden)
+        self.loot = {}           # T166: liegende Beute: id -> {item, n, x, z, i}; hoechstens LOOT_MAX, die aelteste faellt weg
+        self.loot_seq = 0
+        self.incense = {}        # T166: uid -> (x, z, monotonic): haelt Nachtkreaturen INCENSE_S s in INCENSE_R m fern
+        now = time.monotonic()
+        self.pony_last = self.pony_saved = self.creature_last = now
+        self.ticks = 0           # T188a: simulierte Schritte (Kreaturen + Ponys) und ihre Rechenzeit - ohne Spieler bleiben beide stehen
+        self.cpu_s = 0.0
+        self.load()
+
+    def seed(self):
+        """Seed der Simulation (Ausweich-Lose, Ponyschritte): Grund-Seed, je Segment verschoben."""
+        base = int(self.w.state.get("seed", 0)) if self.w.state else 0
+        if self.key == HOME:
+            return base
+        i, j = seg_ij(self.key)
+        return base + i * 7919 + j * 104729
+
+    def store(self):
+        return self.w.state.setdefault("hub_segments", {}).setdefault(self.key, {})
+
+    @property
+    def builder(self):
+        if self.key == HOME:
+            return self.w.state["builder"]
+        return self.store().setdefault("builder", {"pieces": [], "next_uid": 0})
+
+    def pieces(self):
+        return self.builder["pieces"]
+
+    def piece(self, uid):
+        for p in self.pieces():
+            if p["uid"] == uid:
+                return p
+        return None
+
+    def load(self):
+        """Simulationen aus dem Spielstand anlegen, soweit noch keine im Speicher laufen (nach dem Neuladen von save.json bleiben laufende)."""
+        st = self.w.state
+        if not st:
+            return
+        sg = st.get("hub_segments", {}).get(self.key, {})
+        pl = st.get("ponies") if self.key == HOME else sg.get("ponies")
+        if self.ponies is None and isinstance(pl, list) and pl:
+            try:
+                self.ponies = pony_sim.PonySim(pl, seed=self.seed())
+            except (ValueError, KeyError, TypeError):
+                self.ponies = None
+        cl = sg.get("creatures")
+        if self.creatures is None and isinstance(cl, list) and cl:
+            try:
+                self.creatures = creature_sim.CreatureSim(creature_sim.CreatureSim.parse(cl), seed=self.seed())
+            except (ValueError, KeyError, TypeError):
+                self.creatures = None
+        if not self.loot and isinstance(sg.get("loot"), dict):
+            self.loot = {str(k): v for k, v in sg["loot"].items() if isinstance(v, dict)}
+            self.loot_seq = int(sg.get("loot_seq", len(self.loot)))
+
+    def write(self):
+        """Simulationen in den Spielstand (vor dem Speichern)."""
+        if self.ponies is not None:
+            if self.key == HOME:
+                self.w.state["ponies"] = self.ponies.to_saved()   # T134: wie bisher oben im Stand
+            else:
+                self.store()["ponies"] = self.ponies.to_saved()
+        if self.creatures is not None:
+            self.store()["creatures"] = self.creatures.to_saved()
+        if self.loot or "loot" in self.w.state.get("hub_segments", {}).get(self.key, {}):
+            self.store()["loot"] = dict(self.loot)
+            self.store()["loot_seq"] = self.loot_seq
+
+    def size_bytes(self):
+        """T188a: Speicherbedarf des Segments im Spielstand (JSON-Bytes: Module, Herden, Kreaturen, Beute)."""
+        d = {"builder": self.builder, "ponies": self.ponies.to_saved() if self.ponies else [], "creatures": self.creatures.to_saved() if self.creatures else [],
+             "loot": self.loot}
+        return len(json.dumps(d, ensure_ascii=False, separators=(",", ":")).encode())
+
+    def clients(self):
+        return [c for c in self.w.clients.values() if c.seg == self.key]
+
+    def broadcast(self, msg, skip=None):
+        msg["seg"] = seg_ij(self.key)
+        for c in self.clients():
+            if c is not skip:
+                c.send(msg)
+
+    def send_near(self, x, z, msg):
+        msg["seg"] = seg_ij(self.key)
+        for c in self.clients():
+            if c.pos is not None and math.hypot(c.pos["x"] - x, c.pos["z"] - z) <= self.NEAR_R:
+                c.send(msg)
+
+    def drop_loot(self, i, x, z):
+        """T166: Beute der erlegten Kreatur i an (x, z) anlegen (Art -> Beute wie im Client). Gibt die Kennung (Text) fuer die Todesmeldung."""
+        c = self.creatures.list[i]
+        item, n = LOOT[c.kind()]
+        self.loot_seq += 1
+        lid = "h%d" % self.loot_seq
+        self.loot[lid] = {"item": item, "n": n, "x": float(x), "z": float(z), "i": int(i)}
+        while len(self.loot) > LOOT_MAX:
+            self.loot.pop(next(iter(self.loot)))   # die aelteste verschwindet
+        return lid
+
+    def loot_list(self):
+        return [dict(e, id=k) for k, e in self.loot.items()]
+
+    def state_msg(self, t="seg_state"):
+        """Stand des Segments fuer einen eintretenden Client (seg_state) bzw. im welcome."""
+        return {"t": t, "seg": seg_ij(self.key), "modules": self.pieces(), "next_uid": self.builder["next_uid"],
+                "creatures": self.creatures.snapshot() if self.creatures is not None else None,
+                "ponies": self.ponies.snapshot() if self.ponies is not None else None, "loot": self.loot_list()}
+
+    def creatures_tick(self, night):
+        """10 Hz, nur mit Spielern im Segment (sonst ruht es)."""
+        now = time.monotonic()
+        dt = min(now - self.creature_last, 0.5)
+        if self.creatures is None or dt < CREATURE_TICK_S:
+            return
+        self.creature_last = now
+        here = [c for c in self.clients() if c.pos is not None]
+        if not here:
+            return
+        players = [{"id": c.id, "x": c.pos["x"], "z": c.pos["z"], "yaw": c.pos.get("yaw", 0.0), "sh": c.pos.get("sh", False), "dw": bool(c.pos.get("dw", False))} for c in here]   # T153: dw = im tiefen Wasser
+        lights = [(c.pos["x"], c.pos["z"], c.pos.get("lr", 0.0)) for c in here if c.pos.get("lr", 0.0) > 0.0]
+        repel = [(x, z, INCENSE_R) for x, z, t0 in self.incense.values() if now - t0 < INCENSE_S]   # T166: Raeucherwerk
+        t0 = time.perf_counter()
+        entries, events = self.creatures.tick(dt, players, night, lights, repel)
+        self.cpu_s += time.perf_counter() - t0
+        self.ticks += 1
+        for kind, i, pid in events:
+            tgt = self.w.clients.get(pid)
+            if kind == "cdamage" and tgt is not None:
+                tgt.send({"t": "cdamage", "i": i, "seg": seg_ij(self.key)})
+                self.w.vote_log("SCHADEN %s von Kreatur %d (%s)" % (tgt.name, i, self.key))   # T149-Nachtrag: Schadensmeldungen sind im Log belegbar
+            elif kind == "crock" and tgt is not None:   # T161: Felswurf des Riesen
+                tgt.send({"t": "cdamage", "i": i, "rock": True, "seg": seg_ij(self.key)})
+                self.w.vote_log("FELS %s von Riese %d (%s)" % (tgt.name, i, self.key))
+            elif kind == "cblock" and tgt is not None:
+                self.w.vote_log("SCHILD %s blockt Kreatur %d (kein Schaden)" % (tgt.name, i))
+        if entries:
+            for c in here:
+                mine = [e for e in entries if math.hypot(c.pos["x"] - e[1], c.pos["z"] - e[2]) <= self.NEAR_R]
+                if mine:
+                    c.send({"t": "creatures", "list": mine, "seg": seg_ij(self.key)})
+
+    def ponies_tick(self):
+        now = time.monotonic()
+        if self.ponies is None:
+            return
+        dt = min(now - self.pony_last, 0.5)
+        if dt < CREATURE_TICK_S:
+            return
+        self.pony_last = now
+        here = [c for c in self.clients() if c.pos is not None]
+        if not here:
+            return
+        players = [{"id": c.id, "x": c.pos["x"], "z": c.pos["z"], "speed": c.pos.get("speed", 0.0)} for c in here]
+        t0 = time.perf_counter()
+        entries = self.ponies.tick(dt * SIM_SPEED, players)
+        self.cpu_s += time.perf_counter() - t0
+        self.ticks += 1
+        if entries:
+            for c in here:
+                mine = [e for e in entries if math.hypot(c.pos["x"] - e[1], c.pos["z"] - e[2]) <= self.NEAR_R]
+                if mine:
+                    c.send({"t": "ponies", "list": mine, "seg": seg_ij(self.key)})
+        if self.ponies.changed and now - self.pony_saved >= PONY_SAVE_S:   # Herden im Hub-Stand (T134): Zutraulichkeit, Futter, Stellen
+            self.pony_saved = now
+            self.ponies.changed = False
+            self.write()
+            self.w.schedule_save()
 
 
 class HubWorld:
@@ -155,16 +357,8 @@ class HubWorld:
         self.n_in = 0            # T135: Nachrichten ein/aus seit dem letzten STAT-Eintrag im Log
         self.n_out = 0
         self.stat_t = time.monotonic()
-        self.group_segment = [0, 0]   # T174 Etappe 3: Segment der Gruppe (nur zur Anzeige im Log; der Hub teilt nur die Heimat)
-        self.creatures = None    # T133: CreatureSim, erst nach creature_init eines Clients (der Hub kennt das Gelaende nicht)
-        self.loot = {}           # T166: liegende Beute: id -> {item, n, x, z, i}; hoechstens LOOT_MAX, die aelteste faellt weg
-        self.loot_seq = 0
-        self.incense = {}        # T166: uid -> (x, z, Zeitpunkt des Setzens, monotonic): haelt Nachtkreaturen INCENSE_S s in INCENSE_R m fern
-        self.ponies = None       # T134: PonySim (Herden), aus dem Hub-Stand oder nach pony_init eines Clients
-        self.pony_last = time.monotonic()
-        self.pony_saved = time.monotonic()
-        self.creature_acc = 0.0
-        self.creature_last = time.monotonic()
+        self.group_segment = [0, 0]   # T174 Etappe 3: Segment der Gruppe (nur zur Anzeige im Log)
+        self.segs = {}           # T188a: key "i_j" -> Seg (angelegt beim ersten Betreten oder aus dem Stand)
         self.vote = None         # T146: offene Weltregie-Abstimmung (hoechstens eine je Welt)
         self.pending = []        # T118: seit dem letzten Schreiben bestaetigte Modul-Operationen (fuer das erneute Anwenden nach einem Konflikt)
         self.save_failures = 0
@@ -173,11 +367,6 @@ class HubWorld:
         self.has_lease = False
         self.load_from_disk(initial=True)
         self.clock_ref = time.monotonic()
-        if self.state and isinstance(self.state.get("ponies"), list) and self.state["ponies"]:   # T134: Herden im Hub-Stand
-            try:
-                self.ponies = pony_sim.PonySim(self.state["ponies"], seed=int(self.state.get("seed", 0)))
-            except (ValueError, KeyError, TypeError):
-                self.ponies = None
         self.hour0 = float(self.state.get("hour", 9.0)) if self.state else 9.0
         self.day0 = int(self.state.get("day", 0)) if self.state else 0
 
@@ -207,6 +396,8 @@ class HubWorld:
         self.state = state
         self.file_hash = h
         self.dirty = False
+        for sg in self.segs.values():   # T188a: Module kommen aus dem neuen Stand, laufende Simulationen bleiben
+            sg.load()
         self.hour0 = float(state.get("hour", 9.0))
         self.day0 = int(state.get("day", 0))
         self.clock_ref = time.monotonic()
@@ -234,11 +425,13 @@ class HubWorld:
             self.has_lease = False
 
     # --- Operationen auf den Modulen (T117), einzige Stelle der Pruefungen; auch fuer das erneute Anwenden nach einem Konflikt (T118) ---
-    def apply_op(self, by, by_id, msg, replay=False):
-        """Prueft und fuehrt eine Modul-Operation aus. {ok, reason, events, uid}. Ohne ok ist nichts veraendert.
+    def apply_op(self, by, by_id, msg, replay=False, key=HOME):
+        """Prueft und fuehrt eine Modul-Operation im Segment `key` aus (T188a). {ok, reason, events, uid}. Ohne ok ist nichts veraendert.
         replay=True: Wiederholung nach einem Konflikt; fehlt das Ziel von remove/set, gilt das als erledigt."""
         mods = self.mods
-        pieces = self.pieces()
+        sg = self.seg(key)
+        bld = sg.builder
+        pieces = sg.pieces()
         op = msg.get("op")
         rid = msg.get("rid")
 
@@ -294,12 +487,12 @@ class HubWorld:
                 piece = {"uid": 0, "id": mid, "pos": pos, "rot": rot, "cell": cell, "by": by, **extra}
                 if mod["needs"] == "wall_below" and not wall_below(mods, piece, pieces):
                     return refuse("Statik: %s braucht Waende darunter" % mid)
-                piece["uid"] = self.state["builder"]["next_uid"]
-                self.state["builder"]["next_uid"] = piece["uid"] + 1
+                piece["uid"] = bld["next_uid"]
+                bld["next_uid"] = piece["uid"] + 1
                 pieces.append(piece)
                 return {"ok": True, "uid": piece["uid"], "events": [{"t": "module", "ok": True, "op": "place", "rid": rid, "piece": piece, "by": by, "by_id": by_id}]}
             if op == "replace":
-                old = self.piece(int(msg["uid"]))
+                old = sg.piece(int(msg["uid"]))
                 if old is None:
                     return refuse("Das zu ersetzende Modul gibt es nicht (mehr)")
                 if old.get("by", "") and old["by"] != by:
@@ -326,13 +519,13 @@ class HubWorld:
                     pm = mods.get(p["id"])
                     if pm and pm["needs"] == "wall_below" and not wall_below(mods, p, [q for q in rest + [new] if q is not p]):
                         return refuse("Statik: eine Decke verliert ihre Wand")
-                new["uid"] = self.state["builder"]["next_uid"]
-                self.state["builder"]["next_uid"] = new["uid"] + 1
+                new["uid"] = bld["next_uid"]
+                bld["next_uid"] = new["uid"] + 1
                 pieces.remove(old)
                 pieces.append(new)
                 return {"ok": True, "uid": new["uid"], "events": [{"t": "module", "ok": True, "op": "replace", "rid": rid, "uid": old["uid"], "piece": new, "by": by, "by_id": by_id}]}
             if op == "move":   # T141: Verschieben ist EINE Operation (gleiche uid, Erbauer und Zustand), nicht remove + place
-                p = self.piece(int(msg["uid"]))
+                p = sg.piece(int(msg["uid"]))
                 if p is None:
                     return {"ok": True, "events": []} if replay else refuse("Modul gibt es nicht (mehr)")
                 owner = p.get("by", "")
@@ -368,7 +561,7 @@ class HubWorld:
                 p["pos"], p["rot"], p["cell"] = pos, rot, cell   # Felder wie open, wax, honey, by bleiben
                 return {"ok": True, "events": [{"t": "module", "ok": True, "op": "move", "rid": rid, "uid": p["uid"], "piece": p, "by": by, "by_id": by_id}]}
             if op == "remove":
-                p = self.piece(int(msg["uid"]))
+                p = sg.piece(int(msg["uid"]))
                 if p is None:
                     return {"ok": True, "events": []} if replay else refuse("Modul gibt es nicht (mehr)")
                 owner = p.get("by", "")
@@ -377,7 +570,7 @@ class HubWorld:
                 pieces.remove(p)
                 return {"ok": True, "events": [{"t": "module", "ok": True, "op": "remove", "rid": rid, "uid": p["uid"], "by": by, "by_id": by_id, "community": not owner}]}
             if op == "set":
-                p = self.piece(int(msg["uid"]))
+                p = sg.piece(int(msg["uid"]))
                 if p is None:
                     return {"ok": True, "events": []} if replay else refuse("Modul gibt es nicht (mehr)")
                 mod = mods.get(p["id"])
@@ -413,7 +606,7 @@ class HubWorld:
                     continue   # Ziel ist beim Konflikt verloren gegangen: nichts mehr zu tun (und nie ein fremdes Modul mit derselben Nummer treffen)
                 if u in idmap:
                     msg["uid"] = idmap[u]
-            r = self.apply_op(op["by"], op["by_id"], msg, replay=True)
+            r = self.apply_op(op["by"], op["by_id"], msg, replay=True, key=op.get("seg", HOME))
             old_uid = op.get("uid")
             if r["ok"]:
                 new_uid = r.get("uid", old_uid)
@@ -543,15 +736,49 @@ class HubWorld:
             self.schedule_save()
         self.broadcast({"t": "world_set", "what": req["what"], "kind": req.get("kind"), "i": req.get("i"), "by": who, "text": req["text"]})
 
-    # --- Module ---
+    # --- Module (Heimat; T188a: je Segment ueber seg(key)) ---
     def pieces(self):
         return self.state["builder"]["pieces"]
 
     def piece(self, uid):
-        for p in self.pieces():
-            if p["uid"] == uid:
-                return p
-        return None
+        return self.seg(HOME).piece(uid)
+
+    # --- T188a: Segmente ---
+    def seg(self, key):
+        sg = self.segs.get(key)
+        if sg is None:
+            sg = Seg(self, key)
+            self.segs[key] = sg
+        return sg
+
+    def seg_of(self, c):
+        return self.seg(c.seg)
+
+    def move_client(self, c, key):
+        """Client wechselt in Segment `key`. True, wenn es ein Wechsel war (dann sehen ihn die anderen neu: players mit event seg)."""
+        if c.seg == key:
+            return False
+        old = self.segs.get(c.seg)
+        if old is not None and old.ponies is not None:   # wer geht, gibt sein Pony frei
+            freed = old.ponies.release_rider(c.id)
+            if freed is not None:
+                old.broadcast({"t": "pride", "i": freed.i, "rider": 0})
+        frm = c.seg
+        c.seg = key
+        c.pos = None   # alte Ortsangabe gilt im neuen Segment nicht (bis zur naechsten pos)
+        self.seg(key)
+        self.broadcast({"t": "players", "event": "seg", "player": c.info(), "players": self.roster()})
+        self.vote_log("SEGMENT %s: %s -> %s" % (c.name, frm, key))
+        return True
+
+    def seg_report(self):
+        """T188a: je Segment Module, Kreaturen, Ponys, Beute, Spieler und Speicherbedarf (Bytes im Spielstand)."""
+        out = []
+        for key in sorted(self.segs):
+            sg = self.segs[key]
+            out.append({"seg": key, "modules": len(sg.pieces()), "creatures": len(sg.creatures.list) if sg.creatures else 0,
+                        "ponies": len(sg.ponies.list) if sg.ponies else 0, "loot": len(sg.loot), "players": len(sg.clients()), "bytes": sg.size_bytes()})
+        return out
 
     def schedule_save(self):
         self.dirty = True
@@ -598,8 +825,8 @@ class HubWorld:
                 merged = True
             gt = self.game_time()
             self.state["hour"], self.state["day"] = gt["hour"], gt["day"]
-            if self.ponies is not None:
-                self.state["ponies"] = self.ponies.to_saved()   # T134: Herden gehoeren in den Hub-Stand
+            for sg in self.segs.values():   # T188a: Herden, Kreaturen (Lebenspunkte), Beute je Segment in den Stand
+                sg.write()
             data = json.dumps(self.state, ensure_ascii=False).encode()
             if sp.is_file():
                 hist = self.base.dir / "history"
@@ -615,6 +842,9 @@ class HubWorld:
             self.dirty = False
             self.pending = []
         sys.stderr.write("%s Stand %s gespeichert (%d Module)\n" % (time.strftime("%H:%M:%S"), self.name, len(self.pieces())))
+        for r in self.seg_report():   # T188a: Speicherbedarf je Segment
+            sys.stderr.write("%s SEGMENT %s %s: %d Module, %d Kreaturen, %d Ponys, %d Beute, %d Spieler, %d Bytes\n" % (
+                time.strftime("%H:%M:%S"), self.name, r["seg"], r["modules"], r["creatures"], r["ponies"], r["loot"], r["players"], r["bytes"]))
         sys.stderr.flush()
         if merged:
             for op, reason in failed:   # Kollision mit der fremden Aenderung: an den Erbauer zurueck, Material zurueck (Client nimmt das Modul zurueck)
@@ -625,27 +855,10 @@ class HubWorld:
                               "reason": "Konflikt mit einer fremden Aenderung: " + reason})
                 elif tgt is not None:
                     tgt.send({"t": "module", "ok": False, "op": op["msg"].get("op"), "rid": op["msg"].get("rid"), "reason": "Konflikt mit einer fremden Aenderung: " + reason})
-            self.broadcast(self.resync_msg())
+            for c in list(self.clients.values()):   # T188a: jeder bekommt den Stand seines Segments
+                c.send(self.resync_msg(c.seg))
 
     # --- Kreaturen (T133) ---
-    NEAR_R = 150.0   # Kreaturenmeldungen gehen nur an Spieler in diesem Abstand
-
-    def drop_loot(self, i, x, z):
-        """T166: Beute der erlegten Kreatur i an (x, z) anlegen (Art -> Beute wie im Client). Gibt die Kennung (Text) fuer die Todesmeldung."""
-        c = self.creatures.list[i]
-        item, n = LOOT[c.kind()]
-        self.loot_seq += 1
-        lid = "h%d" % self.loot_seq
-        self.loot[lid] = {"item": item, "n": n, "x": float(x), "z": float(z), "i": int(i)}
-        while len(self.loot) > LOOT_MAX:
-            self.loot.pop(next(iter(self.loot)))   # die aelteste verschwindet
-        return lid
-
-    def send_near(self, x, z, msg):
-        for c in list(self.clients.values()):
-            if c.pos is not None and c.pos.get("home", True) and math.hypot(c.pos["x"] - x, c.pos["z"] - z) <= self.NEAR_R:   # T174: nur Heimat
-                c.send(msg)
-
     def is_night(self):
         h = self.game_time()["hour"]
         a = (h - 6.0) / 24.0 * math.tau
@@ -657,32 +870,16 @@ class HubWorld:
         return (1.0 - u * u * (3 - 2 * u)) >= 0.5
 
     def creatures_tick(self):
-        """Wird vom Ticker (unter w.lock) aufgerufen; 10 Hz. Ohne Spieler im Revier wird nichts simuliert und nichts gesendet."""
-        now = time.monotonic()
-        dt = min(now - self.creature_last, 0.5)
-        if self.creatures is None or dt < CREATURE_TICK_S:
+        """Wird vom Ticker (unter w.lock) aufgerufen; 10 Hz. T188a: je Segment, nur wo Spieler sind (sonst ruht es)."""
+        if not self.clients:
             return
-        self.creature_last = now
-        home = [c for c in self.clients.values() if c.pos is not None and c.pos.get("home", True)]   # T174 Etappe 3: nur Spieler in der Heimat
-        players = [{"id": c.id, "x": c.pos["x"], "z": c.pos["z"], "yaw": c.pos.get("yaw", 0.0), "sh": c.pos.get("sh", False), "dw": bool(c.pos.get("dw", False))} for c in home]   # T153: dw = im tiefen Wasser
-        lights = [(c.pos["x"], c.pos["z"], c.pos.get("lr", 0.0)) for c in home if c.pos.get("lr", 0.0) > 0.0]
-        repel = [(x, z, INCENSE_R) for x, z, t0 in self.incense.values() if now - t0 < INCENSE_S]   # T166: Raeucherwerk
-        entries, events = self.creatures.tick(dt, players, self.is_night(), lights, repel)
-        for kind, i, pid in events:
-            tgt = self.clients.get(pid)
-            if kind == "cdamage" and tgt is not None:
-                tgt.send({"t": "cdamage", "i": i})
-                self.vote_log("SCHADEN %s von Kreatur %d" % (tgt.name, i))   # T149-Nachtrag: Schadensmeldungen sind im Log belegbar
-            elif kind == "crock" and tgt is not None:   # T161: Felswurf des Riesen
-                tgt.send({"t": "cdamage", "i": i, "rock": True})
-                self.vote_log("FELS %s von Riese %d" % (tgt.name, i))
-            elif kind == "cblock" and tgt is not None:
-                self.vote_log("SCHILD %s blockt Kreatur %d (kein Schaden)" % (tgt.name, i))
-        if entries:
-            for c in home:   # T174 Etappe 3: Kreaturen der Heimat nur an Spieler in der Heimat
-                mine = [e for e in entries if math.hypot(c.pos["x"] - e[1], c.pos["z"] - e[2]) <= self.NEAR_R]
-                if mine:
-                    c.send({"t": "creatures", "list": mine})
+        night = None
+        for key in {c.seg for c in self.clients.values()}:
+            sg = self.seg(key)
+            if sg.creatures is not None:
+                if night is None:
+                    night = self.is_night()
+                sg.creatures_tick(night)
 
     def stat_tick(self):
         """T135: alle STAT_S Sekunden eine Zeile mit Nachrichtenrate ein/aus ins Log (nur, wenn Spieler da sind)."""
@@ -693,36 +890,21 @@ class HubWorld:
         if self.clients:
             sys.stderr.write("%s STAT %s: %d Spieler, ein %.0f/s, aus %.0f/s, %d Kreaturen aktiv, Ponys %s\n" % (
                 time.strftime("%H:%M:%S"), self.name, len(self.clients), self.n_in / dt, self.n_out / dt,
-                sum(1 for c in (self.creatures.list if self.creatures else []) if c.active), len(self.ponies.list) if self.ponies else 0))
+                sum(1 for sg in self.segs.values() for c in (sg.creatures.list if sg.creatures else []) if c.active), sum(len(sg.ponies.list) for sg in self.segs.values() if sg.ponies)))
+            for key in sorted(self.segs):   # T188a: je Segment Spieler, Schritte und Rechenzeit seit dem Start
+                sg = self.segs[key]
+                sys.stderr.write("%s STAT-SEG %s %s: %d Spieler, %d Schritte, %.1f ms Rechenzeit\n" % (time.strftime("%H:%M:%S"), self.name, key, len(sg.clients()), sg.ticks, sg.cpu_s * 1000.0))
             sys.stderr.flush()
         self.n_in = self.n_out = 0
         self.stat_t = now
 
     def ponies_tick(self):
-        now = time.monotonic()
-        if self.ponies is None:
-            return
-        dt = min(now - self.pony_last, 0.5)
-        if dt < CREATURE_TICK_S:
-            return
-        self.pony_last = now
-        players = [{"id": c.id, "x": c.pos["x"], "z": c.pos["z"], "speed": c.pos.get("speed", 0.0)} for c in self.clients.values() if c.pos is not None and c.pos.get("home", True)]   # T174 Etappe 3
-        entries = self.ponies.tick(dt * SIM_SPEED, players)
-        if entries:
-            for c in list(self.clients.values()):
-                if c.pos is None or not c.pos.get("home", True):
-                    continue
-                mine = [e for e in entries if math.hypot(c.pos["x"] - e[1], c.pos["z"] - e[2]) <= self.NEAR_R]
-                if mine:
-                    c.send({"t": "ponies", "list": mine})
-        if self.ponies.changed and now - self.pony_saved >= PONY_SAVE_S:   # Herden im Hub-Stand (T134): Zutraulichkeit, Futter, Stellen
-            self.pony_saved = now
-            self.ponies.changed = False
-            self.state["ponies"] = self.ponies.to_saved()
-            self.schedule_save()
+        for key in {c.seg for c in self.clients.values()}:   # T188a: nur Segmente mit Spielern
+            self.seg(key).ponies_tick()
 
-    def resync_msg(self):
-        return {"t": "resync", "modules": self.pieces(), "next_uid": self.state["builder"]["next_uid"],
+    def resync_msg(self, key=HOME):
+        sg = self.seg(key)
+        return {"t": "resync", "seg": seg_ij(key), "modules": sg.pieces(), "next_uid": sg.builder["next_uid"],
                 "time": self.game_time(), "players": self.roster(), "seed": self.state["seed"], "gen": self.state["gen"]}
 
     def broadcast(self, msg, skip=None):
@@ -743,14 +925,15 @@ class Client:
         self.name = ""        # Anzeigename (im Chat, am Schild); bei Dopplung "Name (2)"
         self.by = ""          # stabile Erbauer-Kennung name#kurzid (T117)
         self.color = ""
-        self.pos = None              # letzte Position (dict)
+        self.pos = None              # letzte Position (dict), lokal im Segment `seg`
+        self.seg = HOME              # T188a: Segment, in dem der Spieler gerade ist
         self.pos_sent = True
         self.pos_t = 0.0             # T134: Zeit der letzten Position (Tempo)
         self.out = queue.Queue(maxsize=2000)
         self.alive = True
 
     def info(self):
-        return {"id": self.id, "name": self.name, "color": self.color, "by": self.by}
+        return {"id": self.id, "name": self.name, "color": self.color, "by": self.by, "seg": seg_ij(self.seg)}
 
     def send(self, msg):
         if self.world is not None:
@@ -895,6 +1078,10 @@ class Handler(socketserver.StreamRequestHandler):
             if not w.clients:   # erster Spieler: Uhr ab Stand neu starten
                 gt = w.game_time()
                 w.hour0, w.day0, w.clock_ref = gt["hour"], gt["day"], time.monotonic()
+            try:
+                c.seg = seg_key(msg.get("seg"))   # T188a: Segment, in dem der Client startet (aeltere Clients: Heimat)
+            except ValueError:
+                c.seg = HOME
             c.world = w
             c.id = w.next_id
             w.next_id += 1
@@ -903,12 +1090,9 @@ class Handler(socketserver.StreamRequestHandler):
             c.color = COLORS[(c.id - 1) % len(COLORS)]
             others = w.roster()
             w.clients[c.id] = c
-            c.send({"t": "welcome", "id": c.id, "name": name, "by": by, "color": c.color, "seed": w.state["seed"],
-                    "gen": w.state["gen"], "time": w.game_time(), "hps": HOURS_PER_SECOND,
-                    "modules": w.pieces(), "next_uid": w.state["builder"]["next_uid"],
-                    "players": others, "hub": HUB_VERSION,
-                    "creatures": w.creatures.snapshot() if w.creatures is not None else None,
-                    "ponies": w.ponies.snapshot() if w.ponies is not None else None})   # T134   # T133: None = Client schickt creature_init
+            sg = w.seg(c.seg)   # T188a: Module, Kreaturen, Ponys und Beute des Segments, in dem der Client steht
+            c.send(dict(sg.state_msg("welcome"), id=c.id, name=name, by=by, color=c.color, seed=w.state["seed"], gen=w.state["gen"],
+                        time=w.game_time(), hps=HOURS_PER_SECOND, players=others, hub=HUB_VERSION))   # T133/T134: creatures/ponies None = Client schickt init
             w.broadcast({"t": "players", "event": "join", "player": c.info(), "players": w.roster()}, skip=c)
             sys.stderr.write("%s %s: %s (id %d) beigetreten\n" % (time.strftime("%H:%M:%S"), w.name, name, c.id))
             sys.stderr.flush()
@@ -922,17 +1106,19 @@ class Handler(socketserver.StreamRequestHandler):
             if w.clients.pop(c.id, None) is None:
                 return
             w.vote_drop(c)
-            if w.ponies is not None:   # T134: ein Reiter, der geht, gibt das Pony frei (es bleibt stehen)
-                freed = w.ponies.release_rider(c.id)
+            sg = w.segs.get(c.seg)
+            if sg is not None and sg.ponies is not None:   # T134: ein Reiter, der geht, gibt das Pony frei (es bleibt stehen)
+                freed = sg.ponies.release_rider(c.id)
                 if freed is not None:
-                    w.broadcast({"t": "pride", "i": freed.i, "rider": 0})
+                    sg.broadcast({"t": "pride", "i": freed.i, "rider": 0})
             w.broadcast({"t": "players", "event": "leave", "player": c.info(), "players": w.roster()})
             sys.stderr.write("%s %s: %s ging\n" % (time.strftime("%H:%M:%S"), w.name, c.name))
             sys.stderr.flush()
             if not w.clients:
-                if w.ponies is not None and w.ponies.changed:
-                    w.dirty = True       # T134: Herden-Aenderungen (Zutraulichkeit, Futter) gehoeren auch ohne Modulaenderung auf die Platte
-                    w.ponies.changed = False
+                for sg in w.segs.values():
+                    if sg.ponies is not None:
+                        sg.ponies.changed = False
+                w.dirty = True       # T134/T188a: Herden, Lebenspunkte der Kreaturen und Beute gehoeren auch ohne Modulaenderung auf die Platte
                 w.save()      # nach dem letzten Austritt sofort auf die Platte
 
     # --- Nachrichten ---
@@ -956,8 +1142,10 @@ class Handler(socketserver.StreamRequestHandler):
             sh = msg.get("sh") is True   # T149: Schild oben (nur der Zustand; die Entscheidung trifft der Hub)
             pos["sh"] = sh
             pos["dw"] = msg.get("dw") is True   # T153: Spieler im tiefen Wasser (>= 1,5 m; der Hub kennt kein Gelaende): verwischt die Spur des Wolfs
-            seg = msg.get("seg", [0, 0])   # T174 Etappe 3: Segment des Spielers; Positionen sind lokal darin, der Hub simuliert nur die Heimat
-            pos["home"] = not (isinstance(seg, list) and len(seg) == 2 and seg != [0, 0])
+            key = seg_key(msg.get("seg"), c.seg)   # T174/T188a: Segment des Spielers; Positionen sind lokal darin
+            with w.lock:
+                w.move_client(c, key)
+            pos["seg"] = seg_ij(key)
             if c.pos is None or c.pos.get("sh", False) != sh:
                 w.vote_log("SCHILD %s %s" % (c.name, "hebt das Schild" if sh else "senkt das Schild"))
             c.pos = pos
@@ -993,10 +1181,22 @@ class Handler(socketserver.StreamRequestHandler):
             self.pony_msg(c, t, msg)
         elif t == "seg_req":
             self.seg_req(c, msg)
+        elif t == "seg_enter":
+            self.seg_enter(c, msg)
         elif t == "ping":
             c.send({"t": "pong", "ts": msg.get("ts")})
         else:
             c.send({"t": "error", "reason": "Unbekannter Typ"})
+
+    # --- T188a: Segment betreten: Stand des Segments an den Client ---
+    def seg_enter(self, c, msg):
+        """Der Client hat ein Segment fertig aufgebaut (Start oder Wechsel). Der Hub merkt sich das Segment und schickt dessen Stand (seg_state):
+        Module, Kreaturen (None = Client schickt creature_init mit seg), Ponys (None = pony_init), liegende Beute."""
+        w = c.world
+        key = seg_key(msg.get("seg"))
+        with w.lock:
+            w.move_client(c, key)
+            c.send(w.seg(key).state_msg())
 
     # --- T174 Etappe 3: Ueberfahrt in einen anderen Archipel nur mit der ganzen Gruppe ---
     def seg_req(self, c, msg):
@@ -1010,12 +1210,13 @@ class Handler(socketserver.StreamRequestHandler):
         me = c.pos
         apart, fight = [], []
         for o in list(w.clients.values()):
-            p = o.pos
+            p = o.pos if o.seg == c.seg else None   # T188a: wer in einem anderen Segment ist, ist nicht an Bord
             if o is not c:
                 near = p is not None and me is not None and math.hypot(p["x"] - me["x"], p["z"] - me["z"]) <= SEG_GROUP_R
                 if not (near or (p is not None and p.get("st") == "boat")):
                     apart.append(o.name)
-            if p is not None and w.creatures is not None and any(k.state == "chase" and math.hypot(k.x - p["x"], k.z - p["z"]) <= SEG_COMBAT_R for k in w.creatures.list):
+            sg = w.segs.get(o.seg)
+            if p is not None and sg is not None and sg.creatures is not None and any(k.state == "chase" and math.hypot(k.x - p["x"], k.z - p["z"]) <= SEG_COMBAT_R for k in sg.creatures.list):
                 fight.append(o.name)
         if apart or fight:
             w.vote_log("UEBERFAHRT %s nach %d/%d abgelehnt - nicht an Bord: %s; im Kampf: %s" % (c.name, to[0], to[1], ", ".join(apart) or "-", ", ".join(fight) or "-"))
@@ -1029,18 +1230,22 @@ class Handler(socketserver.StreamRequestHandler):
     # --- Kreaturen (T133) ---
     def creature_init(self, c, msg):
         w = c.world
+        key = seg_key(msg.get("seg"), c.seg)
         with w.lock:
-            if w.creatures is not None:
+            if key != c.seg:
+                return   # T188a: verspaetet aus einem anderen Segment
+            sg = w.seg(key)
+            if sg.creatures is not None:
                 # der erste Client gewinnt. Wer zu spaet kam (sein welcome hatte noch keine Kreaturen), bekommt den vollen Stand,
                 # sonst bliebe er ohne Kreaturen, bis er in die Naehe einer aktiven kommt (Nebenbefund T153)
-                c.send({"t": "creatures", "full": True, "list": w.creatures.snapshot()})
+                c.send({"t": "creatures", "full": True, "list": sg.creatures.snapshot(), "seg": seg_ij(key)})
                 return
             entries = creature_sim.CreatureSim.parse(msg.get("list"))   # ValueError -> error-Antwort ueber loop()
-            w.creatures = creature_sim.CreatureSim(entries, seed=int(w.state["seed"]) if w.state else 0)
-            w.creature_last = time.monotonic()
-            snap = {"t": "creatures", "full": True, "list": w.creatures.snapshot()}
-            w.broadcast(snap)
-            sys.stderr.write("%s %s: %d Kreaturen von %s uebernommen\n" % (time.strftime("%H:%M:%S"), w.name, len(w.creatures.list), c.name))
+            sg.creatures = creature_sim.CreatureSim(entries, seed=sg.seed())
+            sg.creature_last = time.monotonic()
+            sg.broadcast({"t": "creatures", "full": True, "list": sg.creatures.snapshot()})
+            w.schedule_save()
+            sys.stderr.write("%s %s: %d Kreaturen in %s von %s uebernommen\n" % (time.strftime("%H:%M:%S"), w.name, len(sg.creatures.list), key, c.name))
             sys.stderr.flush()
 
     ARROW_MAX_V = 36.0      # T152: Pfeiltempo hoechstens (voll gespannt 35 m/s)
@@ -1061,108 +1266,118 @@ class Handler(socketserver.StreamRequestHandler):
         c.arrow_t = now
         w = c.world
         with w.lock:
-            w.send_near(vals[0], vals[2], {"t": "arrow", "by_id": c.id, "x": vals[0], "y": vals[1], "z": vals[2], "vx": vals[3], "vy": vals[4], "vz": vals[5]})
+            w.seg_of(c).send_near(vals[0], vals[2], {"t": "arrow", "by_id": c.id, "x": vals[0], "y": vals[1], "z": vals[2], "vx": vals[3], "vy": vals[4], "vz": vals[5]})
 
     def arrow_hit(self, c, msg):
         """T152: Treffer eines Pfeils (der Schuetze entscheidet); Antwort wie beim Hieb als chit an alle in der Naehe (arrow: true)."""
         w = c.world
         with w.lock:
-            if w.creatures is None:
+            sg = w.seg_of(c)
+            if sg.creatures is None:
                 c.send({"t": "chit", "ok": False, "reason": "keine Kreaturen"})
                 return
             px = c.pos["x"] if c.pos else None
             pz = c.pos["z"] if c.pos else None
-            res = w.creatures.arrow_hit(msg.get("i"), msg.get("dmg"), px, pz)
+            res = sg.creatures.arrow_hit(msg.get("i"), msg.get("dmg"), px, pz)
             if not res["ok"]:
                 c.send({"t": "chit", "ok": False, "i": msg.get("i"), "reason": res["reason"]})
                 return
             out = {"t": "chit", "ok": True, "arrow": True, "i": msg["i"], "hp": res["hp"], "killed": res["killed"], "dodged": bool(res.get("dodged", False)), "by_id": c.id, "x": round(res["x"], 2), "z": round(res["z"], 2)}
             if res["killed"]:
-                out["loot"] = w.drop_loot(msg["i"], res["x"], res["z"])   # T166
-            w.send_near(res["x"], res["z"], out)
+                out["loot"] = sg.drop_loot(msg["i"], res["x"], res["z"])   # T166
+            sg.send_near(res["x"], res["z"], out)
+            w.dirty = True   # T188a: Lebenspunkte gehoeren in den Stand (geschrieben mit dem naechsten Speichern)
 
     def loot_take(self, c, msg):
         """T166: Beute aufnehmen. Nur einer bekommt sie: Antwort an den Nehmenden (ok + item/n oder "schon genommen"), Wegfall an alle in der Naehe."""
         w = c.world
         with w.lock:
+            sg = w.seg_of(c)
             lid = str(msg.get("id", ""))[:32]
-            e = w.loot.pop(lid, None)
+            e = sg.loot.pop(lid, None)
             if e is None:
                 c.send({"t": "loot", "ok": False, "id": lid, "reason": "schon genommen"})
                 return
             if c.pos is None or math.hypot(c.pos["x"] - e["x"], c.pos["z"] - e["z"]) > LOOT_REACH:
-                w.loot[lid] = e
+                sg.loot[lid] = e
                 c.send({"t": "loot", "ok": False, "id": lid, "reason": "zu weit weg"})
                 return
             c.send({"t": "loot", "ok": True, "id": lid, "item": e["item"], "n": e["n"]})
-            w.send_near(e["x"], e["z"], {"t": "loot_gone", "id": lid, "by_id": c.id})
+            sg.send_near(e["x"], e["z"], {"t": "loot_gone", "id": lid, "by_id": c.id})
+            w.dirty = True
             w.vote_log("BEUTE %s nimmt %s x%d" % (c.name, e["item"], e["n"]))
 
     def guard_wake(self, c, msg):
         """T151: ein Client hat das Fundstueck einer Ruine genommen: deren Waechter erwachen (fuer alle). Nur ein Vermerk im Log, keine Antwort."""
         w = c.world
         with w.lock:
-            if w.creatures is not None and w.creatures.wake(str(msg.get("site", ""))[:64]):
+            sg = w.seg_of(c)
+            if sg.creatures is not None and sg.creatures.wake(str(msg.get("site", ""))[:64]):
                 w.vote_log("WAECHTER %s erwacht (Fundstueck genommen von %s)" % (str(msg.get("site", ""))[:64], c.name))
 
     def chit(self, c, msg):
         w = c.world
         with w.lock:
-            if w.creatures is None:
+            sg = w.seg_of(c)
+            if sg.creatures is None:
                 c.send({"t": "chit", "ok": False, "reason": "keine Kreaturen"})
                 return
             px = c.pos["x"] if c.pos else None
             pz = c.pos["z"] if c.pos else None
-            res = w.creatures.hit(msg.get("i"), msg.get("dmg"), px, pz)
+            res = sg.creatures.hit(msg.get("i"), msg.get("dmg"), px, pz)
             if not res["ok"]:
                 c.send({"t": "chit", "ok": False, "i": msg.get("i"), "reason": res["reason"]})
                 return
             out = {"t": "chit", "ok": True, "i": msg["i"], "hp": res["hp"], "killed": res["killed"], "dodged": bool(res.get("dodged", False)), "by_id": c.id, "x": round(res["x"], 2), "z": round(res["z"], 2)}
             if res["killed"]:
-                out["loot"] = w.drop_loot(msg["i"], res["x"], res["z"])   # T166
-            w.send_near(res["x"], res["z"], out)
+                out["loot"] = sg.drop_loot(msg["i"], res["x"], res["z"])   # T166
+            sg.send_near(res["x"], res["z"], out)
+            w.dirty = True   # T188a: Lebenspunkte gehoeren in den Stand (geschrieben mit dem naechsten Speichern)
 
     # --- Ponys (T134) ---
     def pony_msg(self, c, t, msg):
         w = c.world
         with w.lock:
+            sg = w.seg_of(c)   # T188a: Herden des eigenen Segments
             if t == "pony_init":
-                if w.ponies is not None:
+                if seg_key(msg.get("seg"), c.seg) != c.seg:
+                    return   # verspaetet aus einem anderen Segment
+                if sg.ponies is not None:
                     return   # der erste Client gewinnt
                 entries = pony_sim.PonySim.parse(msg.get("list"))
-                w.ponies = pony_sim.PonySim(entries, seed=int(w.state["seed"]) if w.state else 0)
-                w.ponies.changed = True
-                w.pony_last = time.monotonic()
-                w.broadcast({"t": "ponies", "full": True, "list": w.ponies.snapshot()})
-                sys.stderr.write("%s %s: %d Ponys von %s uebernommen\n" % (time.strftime("%H:%M:%S"), w.name, len(w.ponies.list), c.name))
+                sg.ponies = pony_sim.PonySim(entries, seed=sg.seed())
+                sg.ponies.changed = True
+                sg.pony_last = time.monotonic()
+                sg.broadcast({"t": "ponies", "full": True, "list": sg.ponies.snapshot()})
+                sys.stderr.write("%s %s: %d Ponys in %s von %s uebernommen\n" % (time.strftime("%H:%M:%S"), w.name, len(sg.ponies.list), sg.key, c.name))
                 sys.stderr.flush()
                 return
-            if w.ponies is None:
+            if sg.ponies is None:
                 c.send({"t": t, "ok": False, "reason": "keine Ponys"})
                 return
             px = c.pos["x"] if c.pos else None
             pz = c.pos["z"] if c.pos else None
             i = msg.get("i")
             if t == "pfeed":
-                res = w.ponies.feed(i, c.id, px, pz)
+                res = sg.ponies.feed(i, c.id, px, pz)
                 if not res["ok"]:
                     c.send({"t": "pfeed", "ok": False, "i": i, "reason": res["reason"]})
                     return
-                w.send_near(w.ponies.list[i].x, w.ponies.list[i].z, {"t": "pfeed", "ok": True, "i": i, "feeds": res["feeds"], "trust": res["trust"], "rideable": res.get("rideable", False), "by_id": c.id})
+                sg.send_near(sg.ponies.list[i].x, sg.ponies.list[i].z, {"t": "pfeed", "ok": True, "i": i, "feeds": res["feeds"], "trust": res["trust"], "rideable": res.get("rideable", False), "by_id": c.id})
             elif t == "pmount":
-                res = w.ponies.mount(i, c.id, px, pz)
+                res = sg.ponies.mount(i, c.id, px, pz)
                 if not res["ok"]:
                     c.send({"t": "pmount", "ok": False, "i": i, "reason": res["reason"]})
                     return
-                w.broadcast({"t": "pride", "i": i, "rider": c.id})
+                sg.broadcast({"t": "pride", "i": i, "rider": c.id})
             elif t == "pdismount":
-                res = w.ponies.dismount(c.id)
+                res = sg.ponies.dismount(c.id)
                 if not res["ok"]:
                     c.send({"t": "pdismount", "ok": False, "reason": res["reason"]})
                     return
-                w.broadcast({"t": "pride", "i": res["i"], "rider": 0})
+                sg.broadcast({"t": "pride", "i": res["i"], "rider": 0})
             elif t == "phit":
-                res = w.ponies.hit(i, c.id, px, pz)
+                res = sg.ponies.hit(i, c.id, px, pz)
                 if not res["ok"]:
                     c.send({"t": "phit", "ok": False, "i": i, "reason": res["reason"]})
                     return
@@ -1171,16 +1386,21 @@ class Handler(socketserver.StreamRequestHandler):
     def module(self, c, msg):
         w = c.world
         with w.lock:
-            res = w.apply_op(c.by, c.id, msg)
+            key = seg_key(msg.get("seg"), c.seg)   # T188a: Bauen gilt im Segment des Spielers
+            if key != c.seg:
+                c.send({"t": "module", "ok": False, "op": msg.get("op"), "rid": msg.get("rid"), "uid": msg.get("uid"), "reason": "Bauen nur im eigenen Archipel"})
+                return
+            res = w.apply_op(c.by, c.id, msg, key=key)
             if not res["ok"]:
                 c.send({"t": "module", "ok": False, "op": msg.get("op"), "rid": msg.get("rid"), "uid": msg.get("uid"), "reason": res["reason"]})
                 return
+            sg = w.seg(key)
             for ev in res["events"]:
-                w.broadcast(ev)
+                sg.broadcast(ev)   # nur an Spieler dieses Segments; die anderen bekommen den Stand beim Betreten
                 pc = ev.get("piece") or {}
                 if ev.get("op") in ("place", "replace") and pc.get("id") == "incense":   # T166: Raeucherwerk brennt ab jetzt INCENSE_S s
-                    w.incense[int(pc["uid"])] = (float(pc["pos"][0]), float(pc["pos"][2]), time.monotonic())
-            w.pending.append({"by": c.by, "by_id": c.id, "msg": dict(msg), "uid": res.get("uid")})
+                    sg.incense[int(pc["uid"])] = (float(pc["pos"][0]), float(pc["pos"][2]), time.monotonic())
+            w.pending.append({"by": c.by, "by_id": c.id, "msg": dict(msg), "uid": res.get("uid"), "seg": key})
             w.schedule_save()
 
 
@@ -1225,7 +1445,8 @@ def ticker(hub):
                         for c in w.clients.values():
                             c.pos_sent = True
                         for c in list(w.clients.values()):
-                            others = [p for p in moved if p["id"] != c.id]
+                            mine = seg_ij(c.seg)   # T188a: nur Mitspieler im selben Segment
+                            others = [p for p in moved if p["id"] != c.id and p.get("seg", [0, 0]) == mine]
                             if others:
                                 c.send({"t": "pos", "players": others})
                     w.stat_tick()
@@ -1282,9 +1503,8 @@ def main():
     except KeyboardInterrupt:
         pass
     for w in worlds.values():
-        if w.ponies is not None and w.ponies.changed:
-            w.dirty = True      # T134: auch beim Beenden die Herden sichern
-            w.ponies.changed = False
+        if w.state:
+            w.dirty = True      # T134/T188a: beim Beenden Herden, Kreaturen und Beute aller Segmente sichern
         w.save()
         w.release_lease()
 
