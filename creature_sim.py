@@ -35,6 +35,10 @@ G_HP = 14
 G_SPEED = 1.2
 G_AGGRO_R = 40.0         # Umkreis um die Ruine (Mitte gx/gz), in dem er verfolgt
 G_LEAVE_S = 20.0         # so lange alle Spieler ausserhalb -> zurueck und reglos
+G_EDGE = 1.5             # T201: so weit innerhalb der Grenze gilt der Waechter als an der Grenze
+G_RETREAT_S = 2.0        # T201: Rueckzug so lange ...
+G_RETREAT_X = 1.5        # ... mit diesem Vielfachen von G_SPEED; Treffer prallen ab
+RETREAT_MSG = "Der Waechter zieht sich zurueck"
 G_HIT_R = 3.0            # Kegel: Reichweite
 G_CONE_DEG = 45.0        # Kegel: halber Winkel
 G_DAMAGE = 2
@@ -314,7 +318,7 @@ class CreatureSim:
                     c.active = False
                 continue
             near = [p for p in players if _dist(p["x"], p["z"], c.hx, c.hz) <= ACTIVE_R]
-            c.active = bool(near) or (c.guard and c.state in ("chase", "return"))   # T151: ein Waechter kehrt auch heim, wenn keiner zusieht
+            c.active = bool(near) or (c.guard and c.state in ("chase", "return", "retreat"))   # T151: ein Waechter kehrt auch heim, wenn keiner zusieht (T201: auch im Rueckzug)
             if not c.active:
                 continue
             if c.guard:
@@ -480,6 +484,14 @@ class CreatureSim:
             if c.t <= 0.0:
                 c.state = "chase" if g["aggro"] else "return"
             return
+        if c.state == "retreat":   # T201: 2 s mit 1,5-fachem Tempo zum Posten, dann wieder normal
+            d = _dist(c.x, c.z, c.hx, c.hz)
+            if d > 0.05:
+                c.walk(math.atan2(c.hz - c.z, c.hx - c.x), min(G_SPEED * G_RETREAT_X * dt, d), [])
+            c.t -= dt
+            if c.t <= 1e-6:
+                c.state = "chase" if g["aggro"] else "return"
+            return
         inside = [p for p in players if _dist(p["x"], p["z"], g["gx"], g["gz"]) <= G_AGGRO_R]
         target = min(inside, key=lambda p: _dist(p["x"], p["z"], c.x, c.z)) if inside else None
         if c.atk:
@@ -507,7 +519,10 @@ class CreatureSim:
             return
         c.state = "chase"
         if target is None:
-            return   # Spieler gerade ausserhalb: stehen bleiben und warten (G_LEAVE_S laeuft in der Gruppe)
+            if _dist(c.x, c.z, g["gx"], g["gz"]) >= G_AGGRO_R - G_EDGE:   # T201: an der Grenze sofort umdrehen
+                c.state, c.t = "retreat", G_RETREAT_S
+                self._guard(c, dt, players, events)
+            return   # sonst stehen bleiben und warten (G_LEAVE_S laeuft in der Gruppe)
         dist = _dist(target["x"], target["z"], c.x, c.z)
         ang = math.atan2(target["z"] - c.z, target["x"] - c.x)
         c.yaw = ang
@@ -712,6 +727,8 @@ class CreatureSim:
             return {"ok": False, "reason": "schon erledigt"}
         if c.state == "hidden":
             return {"ok": False, "reason": "nicht zu sehen"}   # T153: Wolf bei Tag
+        if c.state == "retreat":
+            return {"ok": False, "reason": RETREAT_MSG, "deflect": True}   # T201: zieht sich zurueck - kein Ziel
         if arrow and c.sees(px, pz) and self._dodge_roll(c) and self._dodge_step(c, px, pz):
             return {"ok": True, "hp": c.hp, "killed": False, "dodged": True, "x": c.x, "z": c.z}   # T161: einem Pfeil ausgewichen
         throw = arrow and c.giant and c.atk != "throw" and TH_MIN < _dist(px, pz, c.x, c.z) <= TH_MAX and self.clock >= c.th_next - EPS
