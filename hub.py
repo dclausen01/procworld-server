@@ -1199,33 +1199,33 @@ class Handler(socketserver.StreamRequestHandler):
             c.send(w.seg(key).state_msg())
 
     # --- T174 Etappe 3: Ueberfahrt in einen anderen Archipel nur mit der ganzen Gruppe ---
+    SEG_DIRS = {(1, 0): "Osten", (-1, 0): "Westen", (0, 1): "Sueden", (0, -1): "Norden"}
+
     def seg_req(self, c, msg):
-        """Ein Client steht am Wechselpunkt (400 m jenseits der Mitte). Erlaubt, wenn jeder andere verbundene Spieler im Boot sitzt oder hoechstens
-        SEG_GROUP_R m vom Antragsteller entfernt ist und niemand im Kampf ist (eine Kreatur jagt in SEG_COMBAT_R m um ihn). Dann geht der Wechsel an alle
-        (seg_switch); sonst nur an den Antragsteller seg_denied mit den Namen. Der Hub haelt nur die Heimat (0, 0); in anderen Segmenten spielen die Clients lokal."""
+        """T193: Ein Client steht am Wechselpunkt (400 m jenseits der Mitte) und darf ALLEIN uebersetzen - Spieler duerfen auf verschiedenen Inseln
+        sein (jedes Segment hat seit T188a seinen eigenen Stand). Abgelehnt nur, wenn er selbst im Kampf ist (eine Kreatur jagt in SEG_COMBAT_R m um ihn).
+        Der Wechsel (seg_switch) geht nur an ihn; wer im alten Segment bleibt, bekommt seg_left ("Anna ist nach Osten gesegelt")."""
         w = c.world
         to = msg.get("to")
         if not (isinstance(to, list) and len(to) == 2 and all(isinstance(v, int) and not isinstance(v, bool) and -2 <= v <= 2 for v in to)):
             raise ValueError("to")
         me = c.pos
-        apart, fight = [], []
-        for o in list(w.clients.values()):
-            p = o.pos if o.seg == c.seg else None   # T188a: wer in einem anderen Segment ist, ist nicht an Bord
-            if o is not c:
-                near = p is not None and me is not None and math.hypot(p["x"] - me["x"], p["z"] - me["z"]) <= SEG_GROUP_R
-                if not (near or (p is not None and p.get("st") == "boat")):
-                    apart.append(o.name)
-            sg = w.segs.get(o.seg)
-            if p is not None and sg is not None and sg.creatures is not None and any(k.state == "chase" and math.hypot(k.x - p["x"], k.z - p["z"]) <= SEG_COMBAT_R for k in sg.creatures.list):
-                fight.append(o.name)
-        if apart or fight:
-            w.vote_log("UEBERFAHRT %s nach %d/%d abgelehnt - nicht an Bord: %s; im Kampf: %s" % (c.name, to[0], to[1], ", ".join(apart) or "-", ", ".join(fight) or "-"))
-            c.send({"t": "seg_denied", "to": to, "apart": apart, "fight": fight})
+        fight = []
+        sg = w.segs.get(c.seg)
+        if me is not None and sg is not None and sg.creatures is not None and any(k.state == "chase" and math.hypot(k.x - me["x"], k.z - me["z"]) <= SEG_COMBAT_R for k in sg.creatures.list):
+            fight.append(c.name)
+        if fight:
+            w.vote_log("UEBERFAHRT %s nach %d/%d abgelehnt - im Kampf" % (c.name, to[0], to[1]))
+            c.send({"t": "seg_denied", "to": to, "apart": [], "fight": fight})
             return
-        w.group_segment = to
-        w.vote_log("UEBERFAHRT %s nach %d/%d mit allen (%d Spieler)" % (c.name, to[0], to[1], len(w.clients)))
         frm = msg.get("from", [0, 0])   # Ausgangssegment: ein Client wechselt nur, wenn er noch dort steht (verspaetete Doppel-Genehmigung)
-        w.broadcast({"t": "seg_switch", "to": to, "from": frm if isinstance(frm, list) and len(frm) == 2 else [0, 0], "by": c.name})
+        frm = frm if isinstance(frm, list) and len(frm) == 2 and all(isinstance(v, int) and not isinstance(v, bool) for v in frm) else [0, 0]
+        w.vote_log("UEBERFAHRT %s allein nach %d/%d" % (c.name, to[0], to[1]))
+        c.send({"t": "seg_switch", "to": to, "from": frm, "by": c.name})
+        note = {"t": "seg_left", "by": c.name, "to": to, "dir": self.SEG_DIRS.get((to[0] - frm[0], to[1] - frm[1]), "")}
+        for o in list(w.clients.values()):
+            if o is not c and o.seg == c.seg:
+                o.send(note)
 
     # --- Kreaturen (T133) ---
     def creature_init(self, c, msg):
