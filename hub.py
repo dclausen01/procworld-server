@@ -13,6 +13,7 @@ Inventar usw. bleiben bei den Clients. Siehe docs/multiplayer-stufe2.md im Spiel
 import hashlib
 import os
 import creature_sim
+import creature_walls
 import pony_sim
 import math
 import hmac
@@ -173,6 +174,7 @@ class Seg:
         self.incense = {}        # T166: uid -> (x, z, monotonic): haelt Nachtkreaturen INCENSE_S s in INCENSE_R m fern
         now = time.monotonic()
         self.pony_last = self.pony_saved = self.creature_last = now
+        self.walls, self.walls_sig = None, None   # T223: Module als Hindernis fuer Kreaturen (creature_walls.Walls), neu bei jeder Aenderung
         self.ticks = 0           # T188a: simulierte Schritte (Kreaturen + Ponys) und ihre Rechenzeit - ohne Spieler bleiben beide stehen
         self.cpu_s = 0.0
         self.load()
@@ -279,6 +281,14 @@ class Seg:
                 "creatures": self.creatures.snapshot() if self.creatures is not None else None,
                 "ponies": self.ponies.snapshot() if self.ponies is not None else None, "loot": self.loot_list()}
 
+    def creature_walls(self):
+        """T223: feste Module dieses Segments fuer die Kreaturen (aus dem Modulstand; neu gebaut, sobald sich Module, Lage oder Tueren aendern)."""
+        pieces = self.pieces()
+        sig = creature_walls.Walls.signature(pieces)
+        if sig != self.walls_sig:
+            self.walls, self.walls_sig = creature_walls.Walls(pieces, self.w.mods), sig
+        return self.walls
+
     def creatures_tick(self, night):
         """10 Hz, nur mit Spielern im Segment (sonst ruht es)."""
         now = time.monotonic()
@@ -293,6 +303,7 @@ class Seg:
         lights = [(c.pos["x"], c.pos["z"], c.pos.get("lr", 0.0)) for c in here if c.pos.get("lr", 0.0) > 0.0]
         repel = [(x, z, INCENSE_R) for x, z, t0 in self.incense.values() if now - t0 < INCENSE_S]   # T166: Raeucherwerk
         t0 = time.perf_counter()
+        self.creatures.walls = self.creature_walls()
         entries, events = self.creatures.tick(dt, players, night, lights, repel)
         self.cpu_s += time.perf_counter() - t0
         self.ticks += 1
