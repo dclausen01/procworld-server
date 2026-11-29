@@ -484,7 +484,7 @@ class HubWorld:
                 extra = fields_of(msg, mod)
                 if any(p.get("cell") == cell for p in pieces):
                     return refuse("Zelle ist schon belegt")
-                piece = {"uid": 0, "id": mid, "pos": pos, "rot": rot, "cell": cell, "by": by, **extra}
+                piece = {"uid": 0, "seg": key, "id": mid, "pos": pos, "rot": rot, "cell": cell, "by": by, **extra}   # T213: Segment im Datensatz
                 if mod["needs"] == "wall_below" and not wall_below(mods, piece, pieces):
                     return refuse("Statik: %s braucht Waende darunter" % mid)
                 piece["uid"] = bld["next_uid"]
@@ -507,7 +507,7 @@ class HubWorld:
                 extra = fields_of(msg, mod)
                 if any(p.get("cell") == cell and p is not old for p in pieces):
                     return refuse("Zelle ist schon belegt")
-                new = {"uid": 0, "id": mid, "pos": old["pos"], "rot": old["rot"], "cell": cell, "by": by, **extra}
+                new = {"uid": 0, "seg": key, "id": mid, "pos": old["pos"], "rot": old["rot"], "cell": cell, "by": by, **extra}
                 if mid in ("door", "doorleaf", "archwindow", "window"):   # T194: auch das einfache Fenster   # T179: Rahmen in der Art der ersetzten Wand; das Tuerblatt erbt sie vom Rahmen. T180: Rundbogen-Fenster in der Turmwand
                     frame = old["id"] if old["id"] in ("stonewall", "timberwall", "towerwall") else (old.get("frame", "") if old["id"] in ("door", "doorleaf", "archwindow", "window") else "")
                     if frame:
@@ -523,7 +523,8 @@ class HubWorld:
                 bld["next_uid"] = new["uid"] + 1
                 pieces.remove(old)
                 pieces.append(new)
-                return {"ok": True, "uid": new["uid"], "events": [{"t": "module", "ok": True, "op": "replace", "rid": rid, "uid": old["uid"], "piece": new, "by": by, "by_id": by_id}]}
+                return {"ok": True, "uid": new["uid"], "events": [{"t": "module", "ok": True, "op": "replace", "rid": rid, "uid": old["uid"], "piece": new, "by": by, "by_id": by_id,
+                                                      "old_id": old["id"], "old_community": not old.get("by", "")}]}   # T213: Bestand des Absenders ausserhalb des Segments
             if op == "move":   # T141: Verschieben ist EINE Operation (gleiche uid, Erbauer und Zustand), nicht remove + place
                 p = sg.piece(int(msg["uid"]))
                 if p is None:
@@ -568,7 +569,7 @@ class HubWorld:
                 if owner and owner != by:
                     return refuse("Fremdes Modul von %s - nur der Erbauer darf es abreissen" % display(owner))
                 pieces.remove(p)
-                return {"ok": True, "events": [{"t": "module", "ok": True, "op": "remove", "rid": rid, "uid": p["uid"], "by": by, "by_id": by_id, "community": not owner}]}
+                return {"ok": True, "events": [{"t": "module", "ok": True, "op": "remove", "rid": rid, "uid": p["uid"], "id": p["id"], "by": by, "by_id": by_id, "community": not owner}]}
             if op == "set":
                 p = sg.piece(int(msg["uid"]))
                 if p is None:
@@ -592,30 +593,32 @@ class HubWorld:
         failed = []
         # T125: Beim erneuten Anwenden vergibt place/replace NEUE uids (der Stand auf der Platte hat einen anderen Zaehler). Folgeoperationen auf die alte uid
         # muessen auf die neue zeigen, sonst treffen remove/set ins Leere oder auf ein fremdes Modul mit derselben Nummer.
-        idmap = {}      # alte uid -> neue uid
-        dead = set()    # alte uids von Modulen, die den Konflikt nicht ueberlebt haben (der Erbauer hat den Rueckzug bekommen)
+        # T213: Schluessel ist (Segment, uid) - uids sind je Segment vergeben, uid 3 in 0_0 und uid 3 in 1_0 sind verschiedene Module.
+        idmap = {}      # (seg, alte uid) -> neue uid
+        dead = set()    # (seg, alte uid) von Modulen, die den Konflikt nicht ueberlebt haben (der Erbauer hat den Rueckzug bekommen)
         for op in ops:
             msg = dict(op["msg"])
             kind = msg.get("op")
+            key = op.get("seg", HOME)
             if kind in ("remove", "set", "replace", "move") and "uid" in msg:
                 try:
-                    u = int(msg["uid"])
+                    u = (key, int(msg["uid"]))
                 except (TypeError, ValueError):
                     u = None
                 if u in dead:
                     continue   # Ziel ist beim Konflikt verloren gegangen: nichts mehr zu tun (und nie ein fremdes Modul mit derselben Nummer treffen)
                 if u in idmap:
                     msg["uid"] = idmap[u]
-            r = self.apply_op(op["by"], op["by_id"], msg, replay=True, key=op.get("seg", HOME))
+            r = self.apply_op(op["by"], op["by_id"], msg, replay=True, key=key)
             old_uid = op.get("uid")
             if r["ok"]:
                 new_uid = r.get("uid", old_uid)
                 if kind in ("place", "replace") and old_uid is not None and new_uid is not None and new_uid != old_uid:
-                    idmap[old_uid] = new_uid
+                    idmap[(key, old_uid)] = new_uid
                 self.pending.append(dict(op, msg=msg, uid=new_uid))   # abgebildete Nachricht merken: ein zweiter Konflikt arbeitet mit den neuen uids weiter
             else:
                 if kind in ("place", "replace") and old_uid is not None:
-                    dead.add(old_uid)
+                    dead.add((key, old_uid))
                 failed.append((op, r["reason"]))
         return failed
 
@@ -852,9 +855,10 @@ class HubWorld:
                 tgt = self.clients.get(op["by_id"])
                 if tgt is not None and op["msg"].get("op") in ("place", "replace") and op.get("uid") is not None:
                     tgt.send({"t": "module", "ok": False, "op": op["msg"]["op"], "rid": op["msg"].get("rid"), "uid": op["uid"], "retracted": True,
-                              "reason": "Konflikt mit einer fremden Aenderung: " + reason})
+                              "seg": seg_ij(op.get("seg", HOME)), "id": op["msg"].get("id"), "reason": "Konflikt mit einer fremden Aenderung: " + reason})   # T213: Rueckzug gilt (Segment, uid)
                 elif tgt is not None:
-                    tgt.send({"t": "module", "ok": False, "op": op["msg"].get("op"), "rid": op["msg"].get("rid"), "reason": "Konflikt mit einer fremden Aenderung: " + reason})
+                    tgt.send({"t": "module", "ok": False, "op": op["msg"].get("op"), "rid": op["msg"].get("rid"), "seg": seg_ij(op.get("seg", HOME)),
+                              "reason": "Konflikt mit einer fremden Aenderung: " + reason})
             for c in list(self.clients.values()):   # T188a: jeder bekommt den Stand seines Segments
                 c.send(self.resync_msg(c.seg))
 
@@ -1386,17 +1390,19 @@ class Handler(socketserver.StreamRequestHandler):
     def module(self, c, msg):
         w = c.world
         with w.lock:
-            key = seg_key(msg.get("seg"), c.seg)   # T188a: Bauen gilt im Segment des Spielers
-            if key != c.seg:
-                c.send({"t": "module", "ok": False, "op": msg.get("op"), "rid": msg.get("rid"), "uid": msg.get("uid"), "reason": "Bauen nur im eigenen Archipel"})
-                return
+            # T213: Jede Operation traegt das Segment, in dem sie entstanden ist (lokal und im Offline-Journal). Sie gilt in DIESEM Segment, auch wenn
+            # der Client inzwischen woanders steht (Journal nach dem Archipelwechsel, Antwort unterwegs beim Gruppenwechsel). Ohne seg (aeltere
+            # Clients): das Segment des Spielers wie bisher.
+            key = seg_key(msg.get("seg"), c.seg)
             res = w.apply_op(c.by, c.id, msg, key=key)
             if not res["ok"]:
-                c.send({"t": "module", "ok": False, "op": msg.get("op"), "rid": msg.get("rid"), "uid": msg.get("uid"), "reason": res["reason"]})
+                c.send({"t": "module", "ok": False, "op": msg.get("op"), "rid": msg.get("rid"), "uid": msg.get("uid"), "seg": seg_ij(key), "reason": res["reason"]})
                 return
             sg = w.seg(key)
             for ev in res["events"]:
                 sg.broadcast(ev)   # nur an Spieler dieses Segments; die anderen bekommen den Stand beim Betreten
+                if c.seg != key:
+                    c.send(dict(ev))   # T213: der Absender steht woanders - er bekommt die Antwort trotzdem (mit seg, sein Client wendet sie dort nicht an)
                 pc = ev.get("piece") or {}
                 if ev.get("op") in ("place", "replace") and pc.get("id") == "incense":   # T166: Raeucherwerk brennt ab jetzt INCENSE_S s
                     sg.incense[int(pc["uid"])] = (float(pc["pos"][0]), float(pc["pos"][2]), time.monotonic())

@@ -10,7 +10,14 @@ fremder Stelle; Bodenplatten darunter bekommen tiefe Schnittwaende. Der Code ist
   seg_modules.py SAVE --move 11,12,13 --to 1_0 --write         verschiebt: Sicherung SAVE.vor-seg_modules-<Zeit>, neue uids im Zielsegment
   seg_modules.py SAVE --delete 11,12 [--seg 0_0] --write       entfernt Module (mit Sicherung)
   seg_modules.py SAVE --heal [--write]                          T209: in ALLEN Segmenten Module mit unbekannter id (nicht in modules.json) und
-                                                                doppelte uid (das zweite) entfernen; ohne --write nur anzeigen
+                                                                doppelte uid (das zweite) entfernen; ohne --write nur anzeigen.
+                                                                T213: falsch einsortierte Saetze (Feld seg != Ablage) wandern in IHR Segment
+  seg_modules.py SAVE --check                                   T213: Identitaet (Segment, uid) pruefen: falsch einsortierte Saetze (seg im
+                                                                Datensatz != Segment der Ablage), doppelte (Segment, uid), Saetze ohne seg.
+                                                                Exit 1, wenn etwas falsch einsortiert oder doppelt ist
+
+T213: Ein Modul ist (Segment, uid); uids sind je Segment vergeben (uid 0 gibt es in jedem Segment). Seit T213 traegt jeder Satz sein Segment ("seg"),
+damit ein falsch einsortierter Satz ERKANNT wird statt an der Lage geraten.
 
 T209: Vergrabene Fremdmodule und Schaechte (Regeln 3/4) brauchen das Gelaende und heilt der Client beim Laden (Builder.heal); im Koop zeigt
 --list --near die Kandidaten, --delete entfernt sie.
@@ -60,8 +67,38 @@ def heal_pieces(pieces, known):
     return keep, gone
 
 
+def misfiled(state):
+    """T213: [(Ablage, Satz)] der Saetze, deren eigenes Segment (Feld seg) nicht die Ablage ist."""
+    out = []
+    for key in segment_keys(state):
+        for p in builder_of(state, key).get("pieces", []):
+            if "seg" in p and p["seg"] != key:
+                out.append((key, p))
+    return out
+
+
+def identity_report(state):
+    """T213: {misfiled, dup, noseg, per_seg} ueber alle Segmente; dup = doppelte (Segment, uid)."""
+    seen, dup, noseg, per = set(), [], 0, {}
+    for key in segment_keys(state):
+        ps = builder_of(state, key).get("pieces", [])
+        per[key] = sorted(p["uid"] for p in ps)
+        for p in ps:
+            ident = (p.get("seg", key), p["uid"])
+            if ident in seen:
+                dup.append((key, p))
+            seen.add(ident)
+            noseg += 0 if "seg" in p else 1
+    return {"misfiled": misfiled(state), "dup": dup, "noseg": noseg, "per_seg": per}
+
+
+def id_known(p, known):
+    return p.get("id") in known
+
+
 def segment_keys(state):
-    return [HOME] + sorted(state.get("hub_segments", {}).keys())
+    # T213: hub_segments traegt auch "0_0" (Kreaturen, Beute der Heimat) - die Module der Heimat liegen trotzdem nur einmal oben (builder)
+    return [HOME] + sorted(k for k in state.get("hub_segments", {}).keys() if k != HOME)
 
 
 def uids_of(text):
@@ -79,35 +116,58 @@ def main(argv=None):
     ap.add_argument("--to", default="")
     ap.add_argument("--write", action="store_true")
     ap.add_argument("--heal", action="store_true")
+    ap.add_argument("--check", action="store_true")
     ap.add_argument("--modules", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "modules.json"))
     a = ap.parse_args(argv)
     with open(a.save, encoding="utf-8") as f:
         state = json.load(f)
+    if a.check:
+        r = identity_report(state)
+        for key, p in r["misfiled"]:
+            print("FALSCH EINSORTIERT: liegt in %s, gehoert nach %s: %s" % (key, p["seg"], fmt(p)))
+        for key, p in r["dup"]:
+            print("DOPPELT (%s, uid %d): %s" % (p.get("seg", key), p["uid"], fmt(p)))
+        for key in r["per_seg"]:
+            print("%s: %d Module, uids %s" % (key, len(r["per_seg"][key]), r["per_seg"][key]))
+        print("T213: %d falsch einsortierte Module, %d doppelte (Segment, uid), %d Saetze ohne seg (vor T213, gelten fuer ihre Ablage)"
+              % (len(r["misfiled"]), len(r["dup"]), r["noseg"]))
+        return 1 if r["misfiled"] or r["dup"] else 0
     if a.heal:
         known = known_ids(a.modules)
         total = 0
         plan = {}
+        moves = misfiled(state)   # T213: erkannt am eigenen Segment des Satzes
+        for key, p in moves:
+            print("%s: gehoert nach %s, verschiebe %s" % (key, p["seg"], fmt(p)))
         for key in segment_keys(state):
             bd = builder_of(state, key)
-            keep, gone = heal_pieces(bd.get("pieces", []), known)
+            own = [p for p in bd.get("pieces", []) if not ("seg" in p and p["seg"] != key)]   # T213: Fremdsaetze zaehlen nicht als doppelte uid
+            keep, gone = heal_pieces(own, known)
             for p in gone:
                 print("%s: entferne %s" % (key, fmt(p)))
             total += len(gone)
             plan[key] = keep
-        print("T209: %d Module zu entfernen (unbekannte id, doppelte uid)" % total)
-        if total == 0 or not a.write:
-            if total and not a.write:
+        print("T209: %d Module zu entfernen (unbekannte id, doppelte uid); T213: %d falsch einsortierte in ihr Segment" % (total, len(moves)))
+        if total + len(moves) == 0 or not a.write:
+            if total + len(moves) and not a.write:
                 print("(Probelauf - mit --write wird geschrieben)")
             return 0
         backup = "%s.vor-seg_modules-%s" % (a.save, time.strftime("%Y%m%d-%H%M%S"))
         shutil.copy2(a.save, backup)
         for key, keep in plan.items():
             builder_of(state, key)["pieces"] = keep
+        for key, p in moves:
+            if id_known(p, known):
+                dst = builder_of(state, p["seg"], create=True)
+                if any(q["uid"] == p["uid"] for q in dst["pieces"]):   # uid im Zielsegment vergeben: neue uid dort
+                    p["uid"] = int(dst.get("next_uid", 0))
+                dst["next_uid"] = max(int(dst.get("next_uid", 0)), p["uid"] + 1)
+                dst["pieces"].append(p)
         tmp = a.save + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(state, f, indent="\t")
         os.replace(tmp, a.save)
-        print("geschrieben: %d Module entfernt; Sicherung %s" % (total, backup))
+        print("geschrieben: %d Module entfernt, %d verschoben; Sicherung %s" % (total, len(moves), backup))
         return 0
     src = builder_of(state, a.seg)
     if a.list or not (a.move or a.delete):
@@ -140,6 +200,7 @@ def main(argv=None):
     if a.move:
         dst = builder_of(state, a.to, create=True)
         for p in pick:
+            p["seg"] = a.to   # T213: der Satz traegt sein Segment
             p["uid"] = int(dst.get("next_uid", 0))
             dst["next_uid"] = p["uid"] + 1
             dst["pieces"].append(p)
