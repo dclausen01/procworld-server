@@ -9,6 +9,11 @@ fremder Stelle; Bodenplatten darunter bekommen tiefe Schnittwaende. Der Code ist
   seg_modules.py SAVE --move 11,12,13 --to 1_0 [--seg 0_0]     zeigt, was verschoben wuerde (nichts wird geschrieben)
   seg_modules.py SAVE --move 11,12,13 --to 1_0 --write         verschiebt: Sicherung SAVE.vor-seg_modules-<Zeit>, neue uids im Zielsegment
   seg_modules.py SAVE --delete 11,12 [--seg 0_0] --write       entfernt Module (mit Sicherung)
+  seg_modules.py SAVE --heal [--write]                          T209: in ALLEN Segmenten Module mit unbekannter id (nicht in modules.json) und
+                                                                doppelte uid (das zweite) entfernen; ohne --write nur anzeigen
+
+T209: Vergrabene Fremdmodule und Schaechte (Regeln 3/4) brauchen das Gelaende und heilt der Client beim Laden (Builder.heal); im Koop zeigt
+--list --near die Kandidaten, --delete entfernt sie.
 
 Am besten bei angehaltenem Hub (der Hub liest eine von aussen geaenderte save.json zwar neu ein, T114, aber so ist nichts gleichzeitig offen)."""
 import argparse
@@ -38,6 +43,27 @@ def fmt(p):
     return "uid %5d  %-14s (%8.2f, %7.2f, %8.2f)  rot %d  %s" % (p["uid"], p["id"], x, y, z, p.get("rot", 0), p.get("by", ""))
 
 
+def known_ids(path):
+    with open(path, encoding="utf-8") as f:
+        return set(json.load(f)["modules"].keys())
+
+
+def heal_pieces(pieces, known):
+    """T209 Regeln 1/2: unbekannte id und doppelte uid entfernen. Gibt (behalten, entfernt) zurueck; die Reihenfolge bleibt."""
+    keep, gone, seen = [], [], set()
+    for p in pieces:
+        if p.get("id") not in known or p["uid"] in seen:
+            gone.append(p)
+            continue
+        seen.add(p["uid"])
+        keep.append(p)
+    return keep, gone
+
+
+def segment_keys(state):
+    return [HOME] + sorted(state.get("hub_segments", {}).keys())
+
+
 def uids_of(text):
     return [int(u) for u in text.split(",") if u.strip()]
 
@@ -52,9 +78,37 @@ def main(argv=None):
     ap.add_argument("--delete", default="")
     ap.add_argument("--to", default="")
     ap.add_argument("--write", action="store_true")
+    ap.add_argument("--heal", action="store_true")
+    ap.add_argument("--modules", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "modules.json"))
     a = ap.parse_args(argv)
     with open(a.save, encoding="utf-8") as f:
         state = json.load(f)
+    if a.heal:
+        known = known_ids(a.modules)
+        total = 0
+        plan = {}
+        for key in segment_keys(state):
+            bd = builder_of(state, key)
+            keep, gone = heal_pieces(bd.get("pieces", []), known)
+            for p in gone:
+                print("%s: entferne %s" % (key, fmt(p)))
+            total += len(gone)
+            plan[key] = keep
+        print("T209: %d Module zu entfernen (unbekannte id, doppelte uid)" % total)
+        if total == 0 or not a.write:
+            if total and not a.write:
+                print("(Probelauf - mit --write wird geschrieben)")
+            return 0
+        backup = "%s.vor-seg_modules-%s" % (a.save, time.strftime("%Y%m%d-%H%M%S"))
+        shutil.copy2(a.save, backup)
+        for key, keep in plan.items():
+            builder_of(state, key)["pieces"] = keep
+        tmp = a.save + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(state, f, indent="\t")
+        os.replace(tmp, a.save)
+        print("geschrieben: %d Module entfernt; Sicherung %s" % (total, backup))
+        return 0
     src = builder_of(state, a.seg)
     if a.list or not (a.move or a.delete):
         near = [float(v) for v in a.near.split(",")] if a.near else None
