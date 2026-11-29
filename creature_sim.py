@@ -6,6 +6,8 @@ import math
 import os
 import random
 
+import creature_walls
+
 REVIER_R = 18.0
 ACTIVE_R = 60.0          # Spieler in diesem Abstand zur Heimat weckt die Kreatur (Sichtweite 22/30 + Revier 18, mit Luft)
 HP = 6
@@ -71,6 +73,13 @@ DODGE_SCALE = float(os.environ.get("PW_DODGE", "1"))
 TH_MIN, TH_MAX, TH_R, TH_WARN_S, TH_CD = 12.0, 30.0, 2.5, 1.2, 4.0
 
 
+# T223: gebaute Module halten Kreaturen auf (creature_walls.py, gleiche Regel wie Builder.creature_push im Spiel); Koerperradius wie Creatures.body_r
+BODY_R, G_SCALE, GI_SCALE = 0.45, 1.3, 2.4
+SWEEP_STEP = 0.15        # Teilschritt gegen Module (kleiner als jeder Koerperradius: kein Sprung durch eine Wand, auch bei 0,5 s Schritt)
+MIN_PROGRESS = 0.1       # weniger Anteil des Schritts geschafft = versperrt
+PLAN_S, PLAN_NONE_S, PLAN_MOVE = 0.5, 2.0, 1.0   # Weg um Module: neu planen nach so vielen s (kein Weg: spaeter), oder wenn das Ziel so weit weiterzieht
+PATH_REACHED, PATH_LOOK = 0.35, 8
+
 SAVED_KEYS = ("x", "z", "yaw", "hp", "st", "respawn", "awake")   # T188a: laufender Zustand (nicht Teil der Grunddaten)
 
 
@@ -112,6 +121,9 @@ class Creature:
             self.state = "idle" if d.get("awake") else "dormant"
         self.respawn = 0.0
         self.active = False
+        self.walls = creature_walls.NONE   # T223: Module des Segments (setzt CreatureSim.tick)
+        self.stuck = False       # T223: kein Weg zum Ziel - geradeaus an die naechste Stelle der Wand, dort stehen
+        self.path, self.path_goal, self.plan_at, self.now = [], None, -1.0, 0.0   # T223: Weg um Module (Simulationsuhr now)
         self.rng = random.Random(seed * 1000003 + i)
         self.src = {k: v for k, v in d.items() if k not in SAVED_KEYS}   # T188a: Grunddaten (Heimat, Raster, Art) fuer den Hub-Stand
         if "hp" in d:   # T188a: gespeicherter Lebensstand (Hub-Neustart)
@@ -183,8 +195,59 @@ class Creature:
             return False
         return self.grid[cz * self.gn + cx] in ("1", "2")
 
-    def walk(self, ang, dist, lights):
-        nx, nz = self.x + math.cos(ang) * dist, self.z + math.sin(ang) * dist
+    def body_r(self):
+        return BODY_R * (G_SCALE if self.guard else (GI_SCALE if self.giant else 1.0))
+
+    def sweep(self, x0, z0, x1, z1):
+        """T223: von (x0, z0) nach (x1, z1) in Teilschritten, jeder aus den Modulen geschoben (gleitet an Waenden entlang)."""
+        if not self.walls.boxes:
+            return x1, z1
+        n = max(1, math.ceil(math.hypot(x1 - x0, z1 - z0) / SWEEP_STEP))
+        dx, dz = (x1 - x0) / n, (z1 - z0) / n
+        x, z, r = x0, z0, self.body_r()
+        for _ in range(n):
+            x, z = self.walls.push(x + dx, z + dz, r)
+        return x, z
+
+    def steer(self, ang, gx, gz):
+        """T223: wie Creatures._steer - Linie zum Ziel frei: unveraendert; sonst Weg um die Module (A*), zum weitesten Wegpunkt mit freier Linie;
+        kein Weg (geschlossenes Haus): geradeaus, an der Wand entlang bis zur naechsten Stelle, dort stehen (stuck)."""
+        self.stuck = False
+        if not self.walls.boxes:
+            return ang
+        r = self.body_r()
+        if not self.walls.line_blocked(self.x, self.z, gx, gz, r * 0.9):
+            self.path = []
+            return ang
+        pg = self.path_goal
+        if (not self.path or pg is None or math.hypot(pg[0] - gx, pg[1] - gz) > PLAN_MOVE) and self.now >= self.plan_at:
+            self.path = self.walls.path(self.x, self.z, gx, gz, r)
+            self.path_goal = (gx, gz)
+            self.plan_at = self.now + (PLAN_S if self.path else PLAN_NONE_S)
+        while len(self.path) > 1 and (math.hypot(self.path[0][0] - self.x, self.path[0][1] - self.z) < PATH_REACHED or
+                                      (self.path[0][0] - self.x) * (self.path[1][0] - self.path[0][0]) + (self.path[0][1] - self.z) * (self.path[1][1] - self.path[0][1]) < 0.0):
+            self.path.pop(0)   # erreicht oder schon vorbei
+        if not self.path:
+            self.stuck = True
+            return ang
+        tx, tz = self.path[0]
+        rl = (r - creature_walls.PLAN_SLACK) * 0.9   # Wegpunkte liegen mit dem Planradius an der Wand
+        for k in range(min(len(self.path), PATH_LOOK) - 1, 0, -1):
+            if not self.walls.line_blocked(self.x, self.z, self.path[k][0], self.path[k][1], rl):
+                tx, tz = self.path[k]
+                break
+        return math.atan2(tz - self.z, tx - self.x)
+
+    def walled(self, px, pz):
+        """T223: feste Wand zwischen der Kreatur und (px, pz)? Dann trifft kein Schlag (begehbare Module zaehlen nicht)."""
+        return self.walls.line_blocked(self.x, self.z, px, pz, 0.0, solid_only=True)
+
+    def walk(self, ang, dist, lights, goal=None):
+        if goal is not None:
+            ang = self.steer(ang, goal[0], goal[1])
+        tx, tz = self.x + math.cos(ang) * dist, self.z + math.sin(ang) * dist
+        nx, nz = self.sweep(self.x, self.z, tx, tz)   # T223
+        walled = math.hypot(nx - tx, nz - tz) > 1e-4   # an einem Modul geglitten
         offx, offz = nx - self.hx, nz - self.hz
         r = math.hypot(offx, offz)
         rr = R_REVIER if self.runner else (G_AGGRO_R if self.guard else (W_REVIER if self.wolf else (GI_REVIER if self.giant else REVIER_R)))
@@ -194,6 +257,8 @@ class Creature:
             return False
         if not self.guard and not self.giant and in_light(nx, nz, lights) and not in_light(self.x, self.z, lights):
             return False   # T151: Waechter meiden kein Licht
+        if walled and dist > 1e-4 and math.hypot(nx - self.x, nz - self.z) < dist * MIN_PROGRESS and not (goal is not None and self.stuck):
+            return False   # T223: an der Wand festgelaufen (ohne Weg zum Ziel bleibt sie an der naechsten Stelle stehen)
         self.x, self.z, self.yaw = nx, nz, ang
         return True
 
@@ -300,9 +365,13 @@ class CreatureSim:
         """T188a: ganzer Stand fuer save.json (CreatureSim(to_saved()) stellt ihn wieder her: Lebenspunkte, Tote, wache Waechter)."""
         return [c.saved() for c in self.list]
 
+    walls = creature_walls.NONE   # T223: Module des Segments (Seg setzt sie vor jedem Schritt, siehe hub.Seg.creature_walls)
+
     def tick(self, dt, players, night, lights, repel=()):
         """Einen Schritt. players: [{id, x, z}], night: bool, lights: [(x, z, r)]. Gibt (aktive Eintraege, Ereignisse [(art, i, spieler_id)])."""
         events = []
+        for c in self.list:
+            c.walls, c.now = self.walls, self.clock
         out = []
         sight = SIGHT_NIGHT if night else SIGHT_DAY
         self.clock += dt
@@ -353,7 +422,7 @@ class CreatureSim:
                     bz += (c.z - lz) / d if d > 0.01 else 0.0
             n = math.hypot(bx, bz)
             if n > 0:
-                c.x, c.z = c.x + bx / n * 3.0 * dt, c.z + bz / n * 3.0 * dt
+                c.x, c.z = c.sweep(c.x, c.z, c.x + bx / n * 3.0 * dt, c.z + bz / n * 3.0 * dt)   # T223
                 c.state, c.t, c.atk = "rest", 0.5, ""
                 return
         if c.state == "stun":
@@ -378,7 +447,7 @@ class CreatureSim:
             spd = SPEED_CHASE_NIGHT if night else SPEED_CHASE_DAY
             if dist > ATTACK_R * 0.9:
                 for off in (0.0, 0.7, -0.7, 1.4, -1.4):
-                    if c.walk(ang + off, spd * dt, lights):
+                    if c.walk(ang + off, spd * dt, lights, (target["x"], target["z"])):
                         break
             elif c.cd <= 0.0 and not in_light(target["x"], target["z"], lights):
                 c.atk, c.at = "windup", 0.0
@@ -407,7 +476,7 @@ class CreatureSim:
             if c.at >= R_WINDUP_S:
                 reach = min(dist, R_JUMP_DIST)
                 c.jx, c.jz = c.x, c.z
-                c.lx, c.lz = c.x + math.cos(c.yaw) * reach, c.z + math.sin(c.yaw) * reach
+                c.lx, c.lz = c.sweep(c.x, c.z, c.x + math.cos(c.yaw) * reach, c.z + math.sin(c.yaw) * reach)   # T223: nicht durch die Wand
                 c.atk, c.at = "jump", 0.0
             return
         if c.atk == "jump":
@@ -415,7 +484,7 @@ class CreatureSim:
             t = min(c.at / R_JUMP_S, 1.0)
             c.x, c.z = c.jx + (c.lx - c.jx) * t, c.jz + (c.lz - c.jz) * t
             if c.at >= R_JUMP_S:
-                if _dist(target["x"], target["z"], c.lx, c.lz) <= R_HIT_R and not in_light(target["x"], target["z"], lights):
+                if _dist(target["x"], target["z"], c.lx, c.lz) <= R_HIT_R and not in_light(target["x"], target["z"], lights) and not c.walled(target["x"], target["z"]):   # T223
                     if shield_blocks(target, c.lx, c.lz):
                         events.append(("cblock", c.i, target["id"]))
                     else:
@@ -432,7 +501,7 @@ class CreatureSim:
             if dh < 3.0:
                 c.state, c.t, c.flat_t = "rest", 2.0, 0.0
             else:
-                c.walk(math.atan2(c.hz - c.z, c.hx - c.x), (R_SPEED_NIGHT if night else R_SPEED_DAY) * dt, lights)
+                c.walk(math.atan2(c.hz - c.z, c.hx - c.x), (R_SPEED_NIGHT if night else R_SPEED_DAY) * dt, lights, (c.hx, c.hz))
             return
         sight = R_SIGHT_NIGHT if night else R_SIGHT_DAY
         chasing = c.state == "chase"
@@ -453,7 +522,7 @@ class CreatureSim:
                 return
             spd = R_SPEED_NIGHT if night else R_SPEED_DAY
             for off in (0.0, 0.7, -0.7, 1.4, -1.4):
-                if c.walk(ang + off, spd * dt, lights):
+                if c.walk(ang + off, spd * dt, lights, (target["x"], target["z"])):
                     break
             return
         if chasing:
@@ -487,7 +556,7 @@ class CreatureSim:
         if c.state == "retreat":   # T201: 2 s mit 1,5-fachem Tempo zum Posten, dann wieder normal
             d = _dist(c.x, c.z, c.hx, c.hz)
             if d > 0.05:
-                c.walk(math.atan2(c.hz - c.z, c.hx - c.x), min(G_SPEED * G_RETREAT_X * dt, d), [])
+                c.walk(math.atan2(c.hz - c.z, c.hx - c.x), min(G_SPEED * G_RETREAT_X * dt, d), [], (c.hx, c.hz))
             c.t -= dt
             if c.t <= 1e-6:
                 c.state = "chase" if g["aggro"] else "return"
@@ -501,7 +570,7 @@ class CreatureSim:
                     c.yaw = math.atan2(target["z"] - c.z, target["x"] - c.x)
                 if c.at >= G_WINDUP_S - EPS:
                     for p in players:   # der Schlag trifft, wer im Kegel steht (in der Regel das Ziel)
-                        if guard_cone(c, p["x"], p["z"]):
+                        if guard_cone(c, p["x"], p["z"]) and not c.walled(p["x"], p["z"]):   # T223
                             events.append(("cblock" if shield_blocks(p, c.x, c.z) else "cdamage", c.i, p["id"]))
                     c.atk, c.at = "strike", 0.0
             elif c.atk == "strike":
@@ -513,7 +582,7 @@ class CreatureSim:
         if not g["aggro"]:
             if _dist(c.x, c.z, c.hx, c.hz) > 0.5:
                 c.state = "return"
-                c.walk(math.atan2(c.hz - c.z, c.hx - c.x), min(G_SPEED * dt, _dist(c.x, c.z, c.hx, c.hz)), [])
+                c.walk(math.atan2(c.hz - c.z, c.hx - c.x), min(G_SPEED * dt, _dist(c.x, c.z, c.hx, c.hz)), [], (c.hx, c.hz))
             else:
                 c.state = "idle"
             return
@@ -528,7 +597,7 @@ class CreatureSim:
         c.yaw = ang
         if dist > G_HIT_R * 0.8:
             for off in (0.0, 0.7, -0.7, 1.4, -1.4):
-                if c.walk(ang + off, G_SPEED * dt, []):
+                if c.walk(ang + off, G_SPEED * dt, [], (target["x"], target["z"])):
                     break
         elif self.clock >= c.due - EPS and self.clock >= g["next_atk"] - EPS:
             # Plan nach vorgesehenen Zeitpunkten: das 10-Hz-Raster verschiebt einen Schlag hoechstens um einen Takt, ohne sich aufzusummieren
@@ -556,7 +625,7 @@ class CreatureSim:
             if c.atk == "windup":
                 c.yaw = math.atan2(target["z"] - c.z, target["x"] - c.x)
                 if c.at >= W_WINDUP_S - EPS:
-                    if cone(c, target["x"], target["z"], W_BITE_R, W_BITE_DEG) and not in_light(target["x"], target["z"], lights):
+                    if cone(c, target["x"], target["z"], W_BITE_R, W_BITE_DEG) and not in_light(target["x"], target["z"], lights) and not c.walled(target["x"], target["z"]):   # T223
                         events.append(("cblock" if shield_blocks(target, c.x, c.z) else "cdamage", c.i, target["id"]))
                     c.atk, c.at = "strike", 0.0
             elif c.atk == "strike":
@@ -570,7 +639,7 @@ class CreatureSim:
             if dh < 2.0:
                 c.state, c.t = "rest", 2.0
             else:
-                c.walk(math.atan2(c.hz - c.z, c.hx - c.x), W_WALK * 2.0 * dt, lights)
+                c.walk(math.atan2(c.hz - c.z, c.hx - c.x), W_WALK * 2.0 * dt, lights, (c.hx, c.hz))
             return
         chasing = c.state == "chase"
         if dist < W_SIGHT or (chasing and dist < W_LOSE):
@@ -579,7 +648,7 @@ class CreatureSim:
             c.yaw = ang
             if dist > W_BITE_R * 0.85:
                 for off in (0.0, 0.6, -0.6, 1.2, -1.2):
-                    if c.walk(ang + off, W_SPEED * dt, lights):
+                    if c.walk(ang + off, W_SPEED * dt, lights, (target["x"], target["z"])):
                         break
             elif c.cd <= 0.0 and not in_light(target["x"], target["z"], lights):
                 c.atk, c.at, c.cd = "windup", 0.0, W_CD
@@ -619,7 +688,7 @@ class CreatureSim:
             elif c.atk == "windup":
                 if c.at >= GI_WARN_S - EPS:
                     for p in near:
-                        if _dist(p["x"], p["z"], c.x, c.z) <= GI_SLAM_R:
+                        if _dist(p["x"], p["z"], c.x, c.z) <= GI_SLAM_R and not c.walled(p["x"], p["z"]):   # T223
                             events.append(("cdamage", c.i, p["id"]))
                     c.atk, c.at, c.cd = "strike", 0.0, GI_CD
             elif c.atk == "strike":
@@ -637,14 +706,14 @@ class CreatureSim:
             c.yaw = ang
             if dist > GI_TRIGGER:
                 for off in (0.0, 0.6, -0.6, 1.2, -1.2):
-                    if c.walk(ang + off, GI_SPEED * dt, []):
+                    if c.walk(ang + off, GI_SPEED * dt, [], (target["x"], target["z"])):
                         break
             elif c.cd <= 0.0:
                 c.atk, c.at = "windup", 0.0
             return
         if _dist(c.x, c.z, c.hx, c.hz) > 1.0:
             c.state = "return"
-            c.walk(math.atan2(c.hz - c.z, c.hx - c.x), GI_SPEED * dt, [])
+            c.walk(math.atan2(c.hz - c.z, c.hx - c.x), GI_SPEED * dt, [], (c.hx, c.hz))
         else:
             c.state = "rest"
 
@@ -653,7 +722,7 @@ class CreatureSim:
         if c.atk == "windup":
             c.yaw = math.atan2(target["z"] - c.z, target["x"] - c.x)
             if c.at >= WINDUP_S:
-                if _dist(target["x"], target["z"], c.x, c.z) <= ATTACK_R * STRIKE_REACH and not in_light(target["x"], target["z"], lights):
+                if _dist(target["x"], target["z"], c.x, c.z) <= ATTACK_R * STRIKE_REACH and not in_light(target["x"], target["z"], lights) and not c.walled(target["x"], target["z"]):   # T223
                     if shield_blocks(target, c.x, c.z):
                         events.append(("cblock", c.i, target["id"]))   # T149: geblockt, kein Schaden
                     else:
@@ -715,7 +784,9 @@ class CreatureSim:
         here_ok = c.walkable(c.x, c.z)
         for k in (s, -s):
             ang = math.atan2(sz * k, sx * k)
-            nx, nz = c.x + math.cos(ang) * DODGE_STEP, c.z + math.sin(ang) * DODGE_STEP
+            nx, nz = c.sweep(c.x, c.z, c.x + math.cos(ang) * DODGE_STEP, c.z + math.sin(ang) * DODGE_STEP)   # T223
+            if math.hypot(nx - c.x, nz - c.z) < DODGE_STEP * 0.5:
+                continue   # Wand im Weg
             # das 2-m-Raster ist an Ruinen groeber als der Schritt: wer schon in einer gesperrten Zelle steht, darf seitwaerts (sonst saesse er fest)
             if c.walkable(nx, nz) or (not here_ok and c.cell(nx, nz) == "0" and _dist(nx, nz, c.hx, c.hz) <= REVIER_R + 30.0):
                 c.x, c.z = nx, nz

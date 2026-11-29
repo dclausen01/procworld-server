@@ -171,7 +171,8 @@
 				"timberwall"
 			],
 			"shape": "box",
-			"vehicle": false
+			"vehicle": false,
+			"walk": false
 		},
 		"bed": {
 			"boxes": [
@@ -232,7 +233,8 @@
 			"produces": false,
 			"replaces": [],
 			"shape": "box",
-			"vehicle": false
+			"vehicle": false,
+			"walk": false
 		},
 		"beehive": {
 			"boxes": [
@@ -293,7 +295,8 @@
 			"produces": true,
 			"replaces": [],
 			"shape": "box",
-			"vehicle": false
+			"vehicle": false,
+			"walk": false
 		},
 		"boat": {
 			"boxes": [
@@ -330,7 +333,8 @@
 			"produces": false,
 			"replaces": [],
 			"shape": "box",
-			"vehicle": true
+			"vehicle": true,
+			"walk": false
 		},
 		"candle": {
 			"boxes": [
@@ -367,7 +371,8 @@
 			"produces": false,
 			"replaces": [],
 			"shape": "box",
-			"vehicle": false
+			"vehicle": false,
+			"walk": false
 		},
 		"ceiling": {
 			"boxes": [
@@ -392,7 +397,8 @@
 			"produces": false,
 			"replaces": [],
 			"shape": "box",
-			"vehicle": false
+			"vehicle": false,
+			"walk": true
 		},
 		"ceiling_hole": {
 			"boxes": [
@@ -453,7 +459,8 @@
 			"produces": false,
 			"replaces": [],
 			"shape": "box",
-			"vehicle": false
+			"vehicle": false,
+			"walk": true
 		},
 		"chair": {
 			"boxes": [
@@ -538,7 +545,8 @@
 			"produces": false,
 			"replaces": [],
 			"shape": "box",
-			"vehicle": false
+			"vehicle": false,
+			"walk": false
 		},
 		"chest": {
 			"boxes": [
@@ -587,7 +595,8 @@
 			"produces": false,
 			"replaces": [],
 			"shape": "box",
-			"vehicle": false
+			"vehicle": false,
+			"walk": false
 		},
 		"cistern": {
 			"boxes": [
@@ -624,7 +633,8 @@
 			"produces": false,
 			"replaces": [],
 			"shape": "box",
-			"vehicle": false
+			"vehicle": false,
+			"walk": false
 		},
 		"coin_heap": {
 			"boxes": [
@@ -673,7 +683,8 @@
 			"produces": false,
 			"replaces": [],
 			"shape": "box",
-			"vehicle": false
+			"vehicle": false,
+			"walk": false
 		},
 		"crenel": {
 			"boxes": [
@@ -734,7 +745,8 @@
 			"produces": false,
 			"replaces": [],
 			"shape": "box",
-			"vehicle": false
+			"vehicle": false,
+			"walk": false
 		},
 		"door": {
 			"boxes": [
@@ -787,7 +799,8 @@
 				"timberwall"
 			],
 			"shape": "box",
-			"vehicle": false
+			"vehicle": false,
+			"walk": false
 		},
 		"doorleaf": {
 			"boxes": [
@@ -831,6 +844,32 @@
 			"elevated": false,
 			"height": 3.0,
 			"leaf": true,
+			"leaf_boxes": {
+				"closed": {
+					"c": [
+						0.0,
+						1.0,
+						0.0
+					],
+					"s": [
+						3.0,
+						2.0,
+						0.100000001490116
+					]
+				},
+				"open": {
+					"c": [
+						-1.5,
+						1.0,
+						1.5
+					],
+					"s": [
+						0.100000001490116,
+						2.0,
+						3.0
+					]
+				}
+			},
 			"needs": "",
 			"place": "wall",
 			"produces": false,
@@ -838,7 +877,8 @@
 				"door"
 			],
 			"shape": "box",
-			"vehicle": false
+			"vehicle": false,
+			"walk": false
 		},
 		"fireplace": {
 			"boxes": [
@@ -935,7 +975,8 @@
 			"produces": false,
 			"replaces": [],
 			"shape": "box",
-			"vehicle": false
+			"vehicle": false,
+			"walk": false
 		},
 		"floor": {
 			"boxes": [
@@ -960,7 +1001,8 @@
 			"produces": false,
 			"replaces": [],
 			"shape": "box",
-			"vehicle": false
+			"vehicle": false,
+			"walk": true
 		},
 		"glider": {
 			"boxes": [
@@ -997,7 +1039,8 @@
 			"produces": false,
 			"replaces": [],
 			"shape": "box",
-			"vehicle": true
+			"vehicle": true,
+			"walk": false
 		},
 		"herbbed": {
 			"boxes": [
@@ -1058,7 +1101,8 @@
 			"produces": false,
 			"replaces": [],
 			"shape": "box",
-			"vehicle": false
+			"vehicle": false,
+			"walk": false
 		},
 		"honeycandle": {
 			"boxes": [
@@ -1095,7 +1139,8 @@
 			"produces": false,
 			"replaces": [],
 			"shape": "box",
-			"vehicle": false
+			"vehicle": false,
+			"walk": false
 		},
 		"icelamp": {
 			"boxes": [
@@ -1132,7 +1177,8 @@
 			"produces": false,
 			"replaces": [],
 			"shape": "box",
-			"vehicle": false
+			"vehicle": false,
+			"walk": false
 		},
 		"incense": {
 			"boxes": [
@@ -1181,7 +1227,8 @@
 			"produces": false,
 			"replaces": [],
 			"shape": "box",
-			"vehicle": false
+			"vehicle": false,
+			"walk": false
 		},
 		"jetty": {
 			"boxes": [
@@ -1230,7 +1277,8 @@
 			"produces": false,
 			"replaces": [],
 			"shape": "box",
-			"vehicle": false
+			"vehicle": false,
+			"walk": true
 		},
 		"ladder": {
 			"boxes": [
@@ -1327,7 +1375,8 @@
 			"produces": false,
 			"replaces": [],
 			"shape": "box",
-			"vehicle": false
+			"vehicle": false,
+			"walk": false
 		},
 		"pelt_rug": {
 			"boxes": [
@@ -1364,7 +1413,8 @@
 			"produces": false,
 			"replaces": [],
 			"shape": "box",
-			"vehicle": false
+			"vehicle": false,
+			"walk": false
 		},
 		"resintorch": {
 			"boxes": [
@@ -1401,7 +1451,8 @@
 			"produces": false,
 			"replaces": [],
 			"shape": "box",
-			"vehicle": false
+			"vehicle": false,
+			"walk": false
 		},
 		"rockheart_trophy": {
 			"boxes": [
@@ -1438,7 +1489,8 @@
 			"produces": false,
 			"replaces": [],
 			"shape": "box",
-			"vehicle": false
+			"vehicle": false,
+			"walk": false
 		},
 		"roof": {
 			"boxes": [
@@ -1463,7 +1515,8 @@
 			"produces": false,
 			"replaces": [],
 			"shape": "slope",
-			"vehicle": false
+			"vehicle": false,
+			"walk": false
 		},
 		"slantwall": {
 			"boxes": [
@@ -1488,7 +1541,8 @@
 			"produces": false,
 			"replaces": [],
 			"shape": "slope",
-			"vehicle": false
+			"vehicle": false,
+			"walk": false
 		},
 		"slateridge": {
 			"boxes": [
@@ -1525,7 +1579,8 @@
 			"produces": false,
 			"replaces": [],
 			"shape": "box",
-			"vehicle": false
+			"vehicle": false,
+			"walk": false
 		},
 		"slateroof": {
 			"boxes": [
@@ -1550,7 +1605,8 @@
 			"produces": false,
 			"replaces": [],
 			"shape": "slope",
-			"vehicle": false
+			"vehicle": false,
+			"walk": false
 		},
 		"stairs": {
 			"boxes": [
@@ -1635,7 +1691,8 @@
 			"produces": false,
 			"replaces": [],
 			"shape": "box",
-			"vehicle": false
+			"vehicle": false,
+			"walk": true
 		},
 		"stone_pillar": {
 			"boxes": [
@@ -1684,7 +1741,8 @@
 			"produces": false,
 			"replaces": [],
 			"shape": "box",
-			"vehicle": false
+			"vehicle": false,
+			"walk": false
 		},
 		"stonearch": {
 			"boxes": [
@@ -1733,7 +1791,8 @@
 			"produces": false,
 			"replaces": [],
 			"shape": "box",
-			"vehicle": false
+			"vehicle": false,
+			"walk": false
 		},
 		"stonebridge": {
 			"boxes": [
@@ -1782,7 +1841,8 @@
 			"produces": false,
 			"replaces": [],
 			"shape": "box",
-			"vehicle": false
+			"vehicle": false,
+			"walk": true
 		},
 		"stonefloor": {
 			"boxes": [
@@ -1807,7 +1867,8 @@
 			"produces": false,
 			"replaces": [],
 			"shape": "box",
-			"vehicle": false
+			"vehicle": false,
+			"walk": true
 		},
 		"stonepost": {
 			"boxes": [
@@ -1856,7 +1917,8 @@
 			"produces": false,
 			"replaces": [],
 			"shape": "box",
-			"vehicle": false
+			"vehicle": false,
+			"walk": false
 		},
 		"stonestair": {
 			"boxes": [
@@ -1941,7 +2003,8 @@
 			"produces": false,
 			"replaces": [],
 			"shape": "box",
-			"vehicle": false
+			"vehicle": false,
+			"walk": true
 		},
 		"stonestep": {
 			"boxes": [
@@ -1966,7 +2029,8 @@
 			"produces": false,
 			"replaces": [],
 			"shape": "box",
-			"vehicle": false
+			"vehicle": false,
+			"walk": true
 		},
 		"stonewall": {
 			"boxes": [
@@ -1991,7 +2055,8 @@
 			"produces": false,
 			"replaces": [],
 			"shape": "box",
-			"vehicle": false
+			"vehicle": false,
+			"walk": false
 		},
 		"table": {
 			"boxes": [
@@ -2064,7 +2129,8 @@
 			"produces": false,
 			"replaces": [],
 			"shape": "box",
-			"vehicle": false
+			"vehicle": false,
+			"walk": false
 		},
 		"timberwall": {
 			"boxes": [
@@ -2149,7 +2215,8 @@
 			"produces": false,
 			"replaces": [],
 			"shape": "box",
-			"vehicle": false
+			"vehicle": false,
+			"walk": false
 		},
 		"torch": {
 			"boxes": [
@@ -2186,7 +2253,8 @@
 			"produces": false,
 			"replaces": [],
 			"shape": "box",
-			"vehicle": false
+			"vehicle": false,
+			"walk": false
 		},
 		"towerwall": {
 			"boxes": [
@@ -2211,7 +2279,8 @@
 			"produces": false,
 			"replaces": [],
 			"shape": "box",
-			"vehicle": false
+			"vehicle": false,
+			"walk": false
 		},
 		"wall": {
 			"boxes": [
@@ -2236,7 +2305,8 @@
 			"produces": false,
 			"replaces": [],
 			"shape": "box",
-			"vehicle": false
+			"vehicle": false,
+			"walk": false
 		},
 		"walltorch": {
 			"boxes": [
@@ -2297,7 +2367,8 @@
 			"produces": false,
 			"replaces": [],
 			"shape": "box",
-			"vehicle": false
+			"vehicle": false,
+			"walk": false
 		},
 		"waystone": {
 			"boxes": [
@@ -2370,7 +2441,8 @@
 			"produces": false,
 			"replaces": [],
 			"shape": "box",
-			"vehicle": false
+			"vehicle": false,
+			"walk": false
 		},
 		"well": {
 			"boxes": [
@@ -2479,7 +2551,8 @@
 			"produces": false,
 			"replaces": [],
 			"shape": "box",
-			"vehicle": false
+			"vehicle": false,
+			"walk": false
 		},
 		"window": {
 			"boxes": [
@@ -2557,7 +2630,8 @@
 				"towerwall"
 			],
 			"shape": "box",
-			"vehicle": false
+			"vehicle": false,
+			"walk": false
 		},
 		"workbench": {
 			"boxes": [
@@ -2606,7 +2680,8 @@
 			"produces": false,
 			"replaces": [],
 			"shape": "box",
-			"vehicle": false
+			"vehicle": false,
+			"walk": false
 		}
 	},
 	"version": 1
