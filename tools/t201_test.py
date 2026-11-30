@@ -108,7 +108,10 @@ try:
     check("T201 Hub: an der Grenze Rueckzug zum Posten", bool(ret) and x_ret is not None and x_ret < R, str(x_ret))
     check("T201 Hub: Tempo im Rueckzug 1,5 x G_SPEED (+-10 %, 10-Hz-Raster)", speed is not None and abs(speed - cs.G_SPEED * cs.G_RETREAT_X) <= 0.18, "%.2f m/s" % (speed or -1))
     check("T201 Hub: Pfeil im Rueckzug prallt ab ('Der Waechter zieht sich zurueck'), Lebenspunkte unveraendert", bool(den) and not den[0].get("ok") and den[0].get("reason") == "Der Waechter zieht sich zurueck" and last is not None and last[6] == hp_ret, str(den and den[0]))
-    check("T201 Hub: nach 2 s wieder chase, steht (kommt nicht nach)", last is not None and last[4] == "chase" and abs(last[1] - es[-2][1][1]) < 0.01 if len(es) >= 2 else False, str(last))
+    # T224: der Pfeil reizt; an der Leine gibt der Waechter auf - nach dem Rueckzug geht er heim (return) statt an der Grenze zu stehen. T201 bleibt: er kommt
+    # nicht nach (steht oder entfernt sich vom Schuetzen, x faellt).
+    check("T201 Hub: nach 2 s kommt er nicht nach (T224: Pfeil-Reiz endet an der Leine -> return, x faellt)", last is not None and (
+        (last[4] == "chase" and abs(last[1] - es[-2][1][1]) < 0.01) or (last[4] == "return" and last[1] <= es[-2][1][1] + 1e-6)) if len(es) >= 2 else False, str(last))
     log = (D / "hub.log").read_text()
     check("T201 Hub: kein Traceback", "Traceback" not in log, "")
 finally:
