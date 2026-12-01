@@ -5,22 +5,30 @@ Wants=network-online.target
 
 [Service]
 # Vorlage: @INSTALL_DIR@ durch den Ordner dieses Repos ersetzen (siehe README.md, Abschnitt Start mit systemd).
-# Optional: User=<dienstbenutzer> (braucht Schreibrecht auf data/ und Lesen von .env)
+# T232: eigener Benutzer statt root. Einmalig anlegen und Rechte setzen:
+#   useradd --system --no-create-home --shell /usr/sbin/nologin procworld
+#   chown -R procworld:procworld @INSTALL_DIR@/data
+#   chgrp procworld @INSTALL_DIR@/.env && chmod 640 @INSTALL_DIR@/.env     # Hub liest .env (Passwoerter), schreibt sie nie
+#   touch /var/log/procworld-hub.log && chown procworld:procworld /var/log/procworld-hub.log
 Type=simple
+User=procworld
+Group=procworld
 WorkingDirectory=@INSTALL_DIR@
 ExecStart=/usr/bin/python3 @INSTALL_DIR@/hub.py
-# Log nach /var/log/procworld-hub.log (Datei wird angehaengt)
+# Log nach /var/log/procworld-hub.log (Datei wird angehaengt; muss dem Benutzer procworld gehoeren, siehe oben)
 StandardOutput=append:/var/log/procworld-hub.log
 StandardError=append:/var/log/procworld-hub.log
 Restart=on-failure
 RestartSec=3
 # Gebunden wird an PW_BIND aus .env (Tailscale-IP), nie 0.0.0.0
 NoNewPrivileges=true
-ProtectSystem=full
-# Liegt der Ordner unter /home: ProtectHome=false setzen
+# T232: Dateisystem schreibgeschuetzt, nur data/ (und das Log, per StandardOutput=append) beschreibbar
+ProtectSystem=strict
+# Liegt der Ordner unter /home: ProtectHome=false setzen (read-only genuegt zum Lesen, der Benutzer braucht aber Zugriff auf den Pfad)
 ProtectHome=read-only
 ReadWritePaths=@INSTALL_DIR@/data
 PrivateTmp=true
+LimitNOFILE=1024
 
 [Install]
 WantedBy=multi-user.target

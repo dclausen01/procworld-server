@@ -131,11 +131,18 @@ def prune_history(hist, max_n=None):
 
 def atomic_write(path, data):
     tmp = path.with_name(path.name + ".tmp")
-    with open(tmp, "wb") as f:
-        f.write(data)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, path)
+    try:
+        with open(tmp, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:   # T232: keine .tmp-Reste, wenn das Schreiben scheitert (Platte voll, Abbruch)
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
 
 
 def extract_meta(data):
