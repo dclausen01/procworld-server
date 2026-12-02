@@ -5,6 +5,9 @@ Wants=network-online.target
 
 [Service]
 # Vorlage: @INSTALL_DIR@ durch den Ordner dieses Repos ersetzen (siehe README.md, Abschnitt Start mit systemd).
+# Wenn der Ordner unter /root oder /home liegt, kann der Dienstbenutzer ihn nicht lesen:
+# dann den Code nach /opt kopieren und die Daten nach /var/lib legen (so laeuft es auf dem
+# Server, siehe deploy/README-install.md).
 # T232: eigener Benutzer statt root. Einmalig anlegen und Rechte setzen:
 #   useradd --system --no-create-home --shell /usr/sbin/nologin procworld
 #   chown -R procworld:procworld @INSTALL_DIR@/data
