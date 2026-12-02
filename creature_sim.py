@@ -361,6 +361,51 @@ class CreatureSim:
                 if g["away"] >= G_LEAVE_S:
                     g["aggro"], g["away"] = False, 0.0
 
+    ROSTER_R = 5.0   # T234: gleiche Art und Heimat innerhalb so vieler m = dasselbe Tier
+    _carried = 0
+
+    def roster(self):
+        """T234: Identitaet je Index [Art, Heimat x, Heimat z] - der Client ordnet damit zu, nicht ueber den Index."""
+        return [[c.kind(), round(c.hx, 2), round(c.hz, 2)] for c in self.list]
+
+    @staticmethod
+    def roster_diff(old, entries):
+        """T234: None, wenn Laenge und Art je Index gleich (Heimat innerhalb ROSTER_R); sonst kurze Beschreibung der Abweichung."""
+        new = entries[:MAX_CREATURES]
+        if len(old) != len(new):
+            return "Laenge %d gegen %d" % (len(old), len(new))
+        for i, (c, d) in enumerate(zip(old, new)):
+            if c.kind() != str(d.get("kind", "")):
+                return "Index %d: Art %s gegen %s" % (i, c.kind() or "-", d.get("kind", "") or "-")
+            if _dist(c.hx, c.hz, float(d["hx"]), float(d["hz"])) > CreatureSim.ROSTER_R:
+                return "Index %d: Heimat weicht ab" % i
+        return None
+
+    @staticmethod
+    def carry_over(old, entries):
+        """T234: Liste des Clients, aber Lebensstand der Tiere des Hubs, die sich zuordnen lassen (gleiche Art, naechste Heimat innerhalb ROSTER_R,
+        jedes alte Tier hoechstens einmal). Unzuordenbare Tiere beginnen frisch."""
+        used, out, n = set(), [], 0
+        for d in entries[:MAX_CREATURES]:
+            k, best, bd = str(d.get("kind", "")), None, CreatureSim.ROSTER_R
+            for j, c in enumerate(old):
+                if j in used or c.kind() != k:
+                    continue
+                dd = _dist(c.hx, c.hz, float(d["hx"]), float(d["hz"]))
+                if dd <= bd:
+                    best, bd = j, dd
+            e = dict(d)
+            if best is not None:
+                used.add(best)
+                sv = old[best].saved()
+                for key in ("hp", "st", "respawn", "awake"):
+                    if key in sv:
+                        e[key] = sv[key]
+                n += 1
+            out.append(e)
+        CreatureSim._carried = n
+        return out
+
     @staticmethod
     def parse(entries):
         """Prueft die Liste vom Client; gibt sie zurueck oder wirft ValueError."""
