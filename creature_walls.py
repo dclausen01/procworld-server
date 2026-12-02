@@ -9,6 +9,7 @@ import math
 
 HEAD, STEP, FOOT = 1.0, 0.3, 0.1
 CELL = 4.0      # Rasterzelle des Index (nach Modulmitte)
+FCELL = 8.0     # Rasterzelle des Grundflaechen-Index (T232)
 REACH = 5.0     # Modulmitte bis Rand eines Quaders hoechstens so weit
 PLAN_CELL, PLAN_MARGINS, PLAN_MAX, PLAN_SLACK = 0.5, (4.0, 9.0), 28.0, 0.1   # Wegsuche: Raster, Rand um a und b (kein Weg: der groessere), groesstes Feld je Achse, Planradius kleiner um
 
@@ -55,13 +56,23 @@ class Walls:
             rows.append((p, m, boxes))
         # Bodenhoehe je Modul: Unterkante des Stapels (Grundflaechen ueberdecken sich in xz)
         foot = [self._footprint(p, boxes) for p, m, boxes in rows]
+        # T232: Rasterindex der Grundflaechen statt Paarvergleich aller Module (war O(n^2): 2000 Module = 0,45 s)
+        fgrid = {}
+        for j, (bx0, bz0, bx1, bz1) in enumerate(foot):
+            for gx in range(math.floor(bx0 / FCELL), math.floor(bx1 / FCELL) + 1):
+                for gz in range(math.floor(bz0 / FCELL), math.floor(bz1 / FCELL) + 1):
+                    fgrid.setdefault((gx, gz), []).append(j)
         for k, (p, m, boxes) in enumerate(rows):
             g = p["pos"][1]
             ax0, az0, ax1, az1 = foot[k]
-            for j, (q, _, _) in enumerate(rows):
+            cand = set()
+            for gx in range(math.floor(ax0 / FCELL), math.floor(ax1 / FCELL) + 1):
+                for gz in range(math.floor(az0 / FCELL), math.floor(az1 / FCELL) + 1):
+                    cand.update(fgrid.get((gx, gz), ()))
+            for j in cand:
                 bx0, bz0, bx1, bz1 = foot[j]
-                if q["pos"][1] < g and ax0 < bx1 and bx0 < ax1 and az0 < bz1 and bz0 < az1:
-                    g = q["pos"][1]
+                if rows[j][0]["pos"][1] < g and ax0 < bx1 and bx0 < ax1 and az0 < bz1 and bz0 < az1:
+                    g = rows[j][0]["pos"][1]
             walk = bool(m.get("walk"))
             ground_floor = m.get("place") == "floor" and m.get("shape") == "box" and not m.get("elevated")
             rot = int(p.get("rot", 0)) * math.pi * 0.5

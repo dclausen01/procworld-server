@@ -35,6 +35,14 @@ HUB_VERSION = "1.0.0"
 PROTOCOL = 1
 MAX_CHAT = 200
 MAX_LINE = 64 * 1024
+# T232: Haertung (der Hub haengt oeffentlich am Funnel)
+MAX_CONN = int(os.environ.get("PW_MAX_CONN", "64"))        # gleichzeitige Verbindungen; darueber sofort "Server voll", ohne Thread
+LOGIN_S = float(os.environ.get("PW_LOGIN_S", "10"))        # Anmeldefenster: wer nicht in dieser Zeit beitritt, wird getrennt
+IDLE_S = 60.0                                              # Angemeldete: Clients senden mindestens alle paar Sekunden (pos/ping)
+BRAKE_N = 3                                                # Passwort-Bremse: so viele Fehlversuche je IP ...
+BRAKE_WINDOW_S = float(os.environ.get("PW_BRAKE_WINDOW_S", "10"))   # ... in so vielen Sekunden ...
+BRAKE_LOCK_S = float(os.environ.get("PW_BRAKE_LOCK_S", "60"))       # ... sperren die IP so lange
+SAVE_MAX = int(os.environ.get("PW_SAVE_MAX", str(8 * 1024 * 1024)))  # save.json hoechstens so gross (Bytes); Pruefstand setzt weniger
 RATE_PER_S = 20      # T123: Nachrichten je Client und Sekunde (Dauer) ...
 RATE_BURST = 50      # ... und kurze Spitze
 STAT_S = float(os.environ.get("PW_STAT_S", "10"))   # T135: Abstand der STAT-Zeilen im Log
@@ -159,6 +167,16 @@ def num(v, lo=-1e7, hi=1e7):
     return float(v)
 
 
+def _no_constant(name):
+    """T232: json.loads nimmt NaN/Infinity/-Infinity sonst an; sie duerfen weder gespeichert noch verteilt werden (save.json waere fuer Godot ungueltig)."""
+    raise ValueError("%s ist keine gueltige Zahl" % name)
+
+
+def parse_line(line):
+    """Eine Nachrichtenzeile lesen; NaN/Infinity werden abgewiesen (ValueError)."""
+    return json.loads(line, parse_constant=_no_constant)
+
+
 class Seg:
     """T188a: Zustand eines Segments im Hub. Module liegen im Spielstand (Heimat: state["builder"], sonst hub_segments[key]["builder"]);
     Kreaturen, Ponys, Beute als Simulation im Speicher, beim Speichern in den Spielstand geschrieben (write)."""
@@ -174,7 +192,8 @@ class Seg:
         self.incense = {}        # T166: uid -> (x, z, monotonic): haelt Nachtkreaturen INCENSE_S s in INCENSE_R m fern
         now = time.monotonic()
         self.pony_last = self.pony_saved = self.creature_last = now
-        self.walls, self.walls_sig = None, None   # T223: Module als Hindernis fuer Kreaturen (creature_walls.Walls), neu bei jeder Aenderung
+        self.walls, self.walls_sig = creature_walls.NONE, None   # T223: Module als Hindernis fuer Kreaturen (creature_walls.Walls), neu bei jeder Aenderung
+        self.walls_job = None    # T232: laufender Neuaufbau (Thread); gebaut wird AUSSERHALB der Welt-Sperre
         self.ticks = 0           # T188a: simulierte Schritte (Kreaturen + Ponys) und ihre Rechenzeit - ohne Spieler bleiben beide stehen
         self.cpu_s = 0.0
         self.load()
@@ -283,10 +302,19 @@ class Seg:
 
     def creature_walls(self):
         """T223: feste Module dieses Segments fuer die Kreaturen (aus dem Modulstand; neu gebaut, sobald sich Module, Lage oder Tueren aendern)."""
+        # T232: Der Aufbau ist O(n^2) in der Modulzahl und lief bisher unter der Welt-Sperre (alle Welten standen still, Issue #8). Jetzt: unter der Sperre nur
+        # der Fingerabdruck (O(n)) und eine flache Kopie, gebaut wird in einem eigenen Thread; bis er fertig ist, gelten die bisherigen Hindernisse.
         pieces = self.pieces()
         sig = creature_walls.Walls.signature(pieces)
-        if sig != self.walls_sig:
-            self.walls, self.walls_sig = creature_walls.Walls(pieces, self.w.mods), sig
+        if sig != self.walls_sig and (self.walls_job is None or not self.walls_job.is_alive()):
+            snap = [dict(p, pos=list(p["pos"])) for p in pieces]
+            mods = self.w.mods
+
+            def build():
+                walls = creature_walls.Walls(snap, mods)
+                self.walls, self.walls_sig = walls, sig   # fertig: eine Zuweisung, unter der Sperre wird nur gelesen
+            self.walls_job = threading.Thread(target=build, daemon=True)
+            self.walls_job.start()
         return self.walls
 
     def creatures_tick(self, night):
@@ -373,6 +401,7 @@ class HubWorld:
         self.vote = None         # T146: offene Weltregie-Abstimmung (hoechstens eine je Welt)
         self.pending = []        # T118: seit dem letzten Schreiben bestaetigte Modul-Operationen (fuer das erneute Anwenden nach einem Konflikt)
         self.save_failures = 0
+        self.save_too_big = False   # T232: Stand ueber SAVE_MAX (Meldung nur einmal)
         self.file_hash = None    # Hash von save.json beim letzten Lesen/Schreiben durch den Hub (T114)
         self.lease_token = secrets.token_hex(16)
         self.has_lease = False
@@ -842,6 +871,14 @@ class HubWorld:
             for sg in self.segs.values():   # T188a: Herden, Kreaturen (Lebenspunkte), Beute je Segment in den Stand
                 sg.write()
             data = json.dumps(self.state, ensure_ascii=False).encode()
+            if len(data) > SAVE_MAX:   # T232: nichts schreiben, die alte Datei bleibt; der Stand bleibt im Speicher
+                if not self.save_too_big:
+                    sys.stderr.write("%s FEHLER %s: Speichern abgelehnt - Stand %d Bytes > Grenze %d Bytes, save.json bleibt unveraendert\n"
+                                     % (time.strftime("%H:%M:%S"), self.name, len(data), SAVE_MAX))
+                    sys.stderr.flush()
+                self.save_too_big = True
+                return
+            self.save_too_big = False
             if sp.is_file():
                 hist = self.base.dir / "history"
                 dst = hist / ("save-%s-%d.json" % (time.strftime("%Y%m%d-%H%M%S"), time.time_ns() % 1000000))
@@ -946,6 +983,7 @@ class Client:
         self.pos_t = 0.0             # T134: Zeit der letzten Position (Tempo)
         self.out = queue.Queue(maxsize=2000)
         self.alive = True
+        self.wt = None               # T232: Schreib-Thread erst nach der Anmeldung (vorher direkt senden: eine Verbindung = ein Thread)
 
     def info(self):
         return {"id": self.id, "name": self.name, "color": self.color, "by": self.by, "seg": seg_ij(self.seg)}
@@ -953,12 +991,22 @@ class Client:
     def send(self, msg):
         if self.world is not None:
             self.world.n_out += 1
+        if self.wt is None:
+            try:
+                self.sock.sendall((json.dumps(msg, ensure_ascii=False, separators=(",", ":")) + "\n").encode())
+            except OSError:
+                self.alive = False
+            return
         if self.alive:
             try:
                 self.out.put_nowait(msg)
             except queue.Full:
                 self.alive = False      # Client liest nicht mehr: trennen
                 self.close()
+
+    def start_writer(self):
+        self.wt = threading.Thread(target=self.writer, daemon=True)
+        self.wt.start()
 
     def close(self):
         self.alive = False
@@ -985,12 +1033,10 @@ class Handler(socketserver.StreamRequestHandler):
     def handle(self):
         c = Client(self.hub, self.request)
         self.request.setsockopt(__import__("socket").IPPROTO_TCP, __import__("socket").TCP_NODELAY, 1)
-        self.request.settimeout(60.0)      # Clients senden mindestens alle paar Sekunden (pos/ping)
-        wt = threading.Thread(target=c.writer, daemon=True)
-        wt.start()
+        self.request.settimeout(LOGIN_S)   # T232: Anmeldefenster (bisher 60 s); nach dem Beitritt IDLE_S
         try:
             self.loop(c)
-        except (OSError, ValueError):
+        except (OSError, ValueError, OverflowError):
             pass
         finally:
             self.leave(c)
@@ -1019,7 +1065,7 @@ class Handler(socketserver.StreamRequestHandler):
                 c.send({"t": "error", "reason": "Zeile zu lang"})
                 return
             try:
-                msg = json.loads(line)
+                msg = parse_line(line)
                 if not isinstance(msg, dict):
                     raise ValueError
             except ValueError:
@@ -1035,7 +1081,7 @@ class Handler(socketserver.StreamRequestHandler):
                 continue
             try:
                 self.dispatch(c, t, msg)
-            except (ValueError, KeyError, TypeError) as e:
+            except (ValueError, KeyError, TypeError, OverflowError) as e:
                 c.send({"t": "error", "reason": "Ungueltige Nachricht (%s): %s" % (t, e)})
 
     # --- join / leave ---
@@ -1046,6 +1092,11 @@ class Handler(socketserver.StreamRequestHandler):
 
     def join(self, c, msg):
         worlds = self.hub.worlds
+        ip = self.client_address[0]
+        left = self.hub.brake_left(ip)
+        if left > 0:   # T232: gesperrte IP - auch ein richtiges Passwort hilft nicht, solange die Sperre laeuft
+            self.hub.brake_log(ip, msg, "gesperrt (noch %d s)" % math.ceil(left))
+            return self.reject(c, "Zu viele Versuche - gesperrt fuer %d s" % math.ceil(left))
         name = str(msg.get("name", "")).strip()[:24]
         w = worlds.get(str(msg.get("welt", "")))
         proto = msg.get("protocol")   # T124: Pflichtfeld; fehlt es oder ist es null/kein Integer, sauberes reject statt Traceback
@@ -1054,10 +1105,12 @@ class Handler(socketserver.StreamRequestHandler):
         if isinstance(proto, bool) or not isinstance(proto, int) or proto != PROTOCOL:
             return self.reject(c, "Protokollversion passt nicht (Hub %d)" % PROTOCOL)
         if w is None:
+            self.hub.brake_fail(ip, msg, "unbekannte Welt")
             return self.reject(c, "Unbekannte Welt")
         if w.blocked:
             return self.reject(c, "Hub gestoert: die Sperre der Welt kann nicht geschrieben werden - bitte spaeter erneut versuchen")
         if not hmac.compare_digest(str(msg.get("passwort", "")).encode(), w.base.password.encode()):
+            self.hub.brake_fail(ip, msg, "Passwort falsch")
             return self.reject(c, "Passwort falsch")
         if not name:
             return self.reject(c, "Name fehlt")
@@ -1098,6 +1151,9 @@ class Handler(socketserver.StreamRequestHandler):
             except ValueError:
                 c.seg = HOME
             c.world = w
+            self.hub.logged_in(self.request)   # T232: Anmeldefenster zu, ab jetzt gilt IDLE_S
+            self.request.settimeout(IDLE_S)
+            c.start_writer()
             c.id = w.next_id
             w.next_id += 1
             c.name = name
@@ -1425,10 +1481,96 @@ class Hub(socketserver.ThreadingTCPServer):
     allow_reuse_address = True
     daemon_threads = True
 
+    request_queue_size = 128
+
     def __init__(self, addr, worlds):
         self.worlds = worlds
+        self.conn_lock = threading.Lock()   # T232: Verbindungszaehler, Anmeldefristen, Bremse (eigene Sperre, nie unter der Welt-Sperre warten)
+        self.conns = 0
+        self.full_n = 0
+        self.pending = {}                   # Socket -> Frist der Anmeldung (monotonic)
+        self.brake = {}                     # IP -> {"fails": [Zeiten], "until": Zeit}
         Handler.hub = self
         super().__init__(addr, Handler)
+
+    def process_request(self, request, client_address):
+        """T232: Verbindungsgrenze. Ueber MAX_CONN: Meldung und schliessen, ohne Thread."""
+        with self.conn_lock:
+            full = self.conns >= MAX_CONN
+            if not full:
+                self.conns += 1
+                self.pending[request] = time.monotonic() + LOGIN_S
+            else:
+                self.full_n += 1
+                n = self.full_n
+        if full:
+            try:
+                request.settimeout(1.0)
+                request.sendall(b'{"t":"reject","reason":"Server voll"}\n')
+            except OSError:
+                pass
+            self.shutdown_request(request)
+            if n == 1 or n % 100 == 0:
+                sys.stderr.write("%s VERBINDUNG abgewiesen: Server voll (%d Verbindungen, %d abgewiesen)\n" % (time.strftime("%H:%M:%S"), MAX_CONN, n))
+                sys.stderr.flush()
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self.drop_conn(request)
+            raise
+
+    def drop_conn(self, request):
+        with self.conn_lock:
+            self.conns -= 1
+            self.pending.pop(request, None)
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self.drop_conn(request)
+
+    def logged_in(self, request):
+        with self.conn_lock:
+            self.pending.pop(request, None)
+
+    def reap_login(self):
+        """T232: Verbindungen, die sich nicht rechtzeitig angemeldet haben, trennen (auch wenn sie tropfenweise senden)."""
+        now = time.monotonic()
+        with self.conn_lock:
+            late = [s for s, t in self.pending.items() if t < now]
+            for s in late:
+                del self.pending[s]
+        for s in late:
+            try:
+                s.shutdown(2)
+            except OSError:
+                pass
+
+    # --- Passwort-Bremse (T232) ---
+    def brake_left(self, ip):
+        now = time.monotonic()
+        with self.conn_lock:
+            b = self.brake.get(ip)
+            return max(0.0, b["until"] - now) if b else 0.0
+
+    def brake_log(self, ip, msg, what):
+        sys.stderr.write("%s ANMELDUNG fehlgeschlagen: ip=%s welt=%s name=%s - %s\n"   # nie das Passwort
+                         % (time.strftime("%H:%M:%S"), ip, str(msg.get("welt", ""))[:24], str(msg.get("name", ""))[:24], what))
+        sys.stderr.flush()
+
+    def brake_fail(self, ip, msg, what):
+        now = time.monotonic()
+        with self.conn_lock:
+            for k in [k for k, b in self.brake.items() if b["until"] < now and not b["fails"]]:   # Eintraege aufraeumen
+                del self.brake[k]
+            b = self.brake.setdefault(ip, {"fails": [], "until": 0.0})
+            b["fails"] = [t for t in b["fails"] if now - t < BRAKE_WINDOW_S] + [now]
+            locked = len(b["fails"]) >= BRAKE_N
+            if locked:
+                b["until"], b["fails"] = now + BRAKE_LOCK_S, []
+        self.brake_log(ip, msg, what + (" - IP %d s gesperrt" % BRAKE_LOCK_S if locked else ""))
 
 
 def note_lease(w, ok):
@@ -1455,6 +1597,7 @@ def ticker(hub):
     while True:
         time.sleep(POS_TICK_S)
         try:
+            hub.reap_login()
             for w in list(hub.worlds.values()):
                 with w.lock:
                     moved = [c.pos for c in w.clients.values() if c.pos is not None and not c.pos_sent]
