@@ -186,6 +186,7 @@ class Seg:
         self.w = w
         self.key = key
         self.creatures = None    # T133: CreatureSim, erst nach creature_init eines Clients (der Hub kennt das Gelaende nicht) oder aus dem Stand
+        self.roster_live = False  # T234: ein Client hat die Kreaturenliste bestaetigt (sonst stammt sie aus dem Spielstand)
         self.ponies = None       # T134: PonySim (Herden)
         self.loot = {}           # T166: liegende Beute: id -> {item, n, x, z, i}; hoechstens LOOT_MAX, die aelteste faellt weg
         self.loot_seq = 0
@@ -297,7 +298,7 @@ class Seg:
     def state_msg(self, t="seg_state"):
         """Stand des Segments fuer einen eintretenden Client (seg_state) bzw. im welcome."""
         return {"t": t, "seg": seg_ij(self.key), "modules": self.pieces(), "next_uid": self.builder["next_uid"],
-                "creatures": self.creatures.snapshot() if self.creatures is not None else None,
+                "creatures": self.creatures.snapshot() if self.creatures is not None else None, "roster": self.creatures.roster() if self.creatures is not None else None,
                 "ponies": self.ponies.snapshot() if self.ponies is not None else None, "loot": self.loot_list()}
 
     def creature_walls(self):
@@ -1306,15 +1307,37 @@ class Handler(socketserver.StreamRequestHandler):
             if key != c.seg:
                 return   # T188a: verspaetet aus einem anderen Segment
             sg = w.seg(key)
-            if sg.creatures is not None:
-                # der erste Client gewinnt. Wer zu spaet kam (sein welcome hatte noch keine Kreaturen), bekommt den vollen Stand,
-                # sonst bliebe er ohne Kreaturen, bis er in die Naehe einer aktiven kommt (Nebenbefund T153)
-                c.send({"t": "creatures", "full": True, "list": sg.creatures.snapshot(), "seg": seg_ij(key)})
-                return
             entries = creature_sim.CreatureSim.parse(msg.get("list"))   # ValueError -> error-Antwort ueber loop()
+            if sg.creatures is not None:
+                diff = creature_sim.CreatureSim.roster_diff(sg.creatures.list, entries)
+                if diff is None:
+                    # gleiche Liste: wer zu spaet kam (sein welcome hatte noch keine Kreaturen), bekommt den vollen Stand (Nebenbefund T153)
+                    sg.roster_live = True
+                    c.send({"t": "creatures", "full": True, "list": sg.creatures.snapshot(), "roster": sg.creatures.roster(), "seg": seg_ij(key)})
+                    return
+                if sg.roster_live:
+                    # T234: ein Client hat die Liste schon bestaetigt - keine stille Uebernahme, der Neue bekommt den Hub-Stand
+                    c.send({"t": "error", "reason": "andere Kreaturenliste - bitte Spiel neu laden (Hub %d, du %d: %s)" % (len(sg.creatures.list), len(entries), diff)})
+                    c.send({"t": "creatures", "full": True, "list": sg.creatures.snapshot(), "roster": sg.creatures.roster(), "seg": seg_ij(key)})
+                    sys.stderr.write("%s %s: Kreaturenliste von %s weicht ab (Hub %d, Client %d: %s) - Hub-Stand geschickt\n" % (
+                        time.strftime("%H:%M:%S"), w.name, c.name, len(sg.creatures.list), len(entries), diff))
+                    sys.stderr.flush()
+                    return
+                # T234: die Liste stammt aus dem Spielstand und ist noch von keinem Client bestaetigt: Geometrie und Arten kennt nur der Client
+                old = sg.creatures
+                sg.creatures = creature_sim.CreatureSim(creature_sim.CreatureSim.carry_over(old.list, entries), seed=sg.seed())
+                sg.creature_last = time.monotonic()
+                sg.roster_live = True
+                sg.broadcast({"t": "creatures", "full": True, "list": sg.creatures.snapshot(), "roster": sg.creatures.roster()})
+                w.schedule_save()
+                sys.stderr.write("%s %s: Kreaturenliste %d -> %d in %s von %s uebernommen (%d Staende behalten)\n" % (
+                    time.strftime("%H:%M:%S"), w.name, len(old.list), len(sg.creatures.list), key, c.name, creature_sim.CreatureSim._carried))
+                sys.stderr.flush()
+                return
             sg.creatures = creature_sim.CreatureSim(entries, seed=sg.seed())
+            sg.roster_live = True
             sg.creature_last = time.monotonic()
-            sg.broadcast({"t": "creatures", "full": True, "list": sg.creatures.snapshot()})
+            sg.broadcast({"t": "creatures", "full": True, "list": sg.creatures.snapshot(), "roster": sg.creatures.roster()})
             w.schedule_save()
             sys.stderr.write("%s %s: %d Kreaturen in %s von %s uebernommen\n" % (time.strftime("%H:%M:%S"), w.name, len(sg.creatures.list), key, c.name))
             sys.stderr.flush()
