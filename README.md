@@ -85,3 +85,12 @@ python3 hub.py
 
 Der Server legt die übrigen Dateien (`meta.json`, `lease.json`, `history/`) selbst an. Beim Beitritt sind Seed, Weltform, Module (Kennungen, Stellen, Erbauer),
 nächste Modulnummer und Spielzeit identisch mit dem alten Server (die Uhr steht still, solange der Server aus ist, und läuft ab dem Spielstand weiter); Ponyherden werden aus dem Spielstand weitergeführt. Das prüft `tools/t112_test.py`.
+
+## 5. Herkunft und Lizenz
+
+Der Server gehört zum Spiel [procworld](https://github.com/dclausen01/procworld). Beide sind
+als Schulprojekt entstanden und stehen unter der **MIT-Lizenz** (siehe `LICENSE`): benutzen,
+ändern und weitergeben erlaubt, Namensnennung genügt.
+
+Der Hub speichert Weltdaten in `data/` und Passwörter ausschließlich in `.env` (beides in
+`.gitignore`). Es gibt keine Konten, keine Telemetrie und keinen Zugriff auf Spieler-PCs.

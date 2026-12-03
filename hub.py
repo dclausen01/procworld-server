@@ -275,6 +275,16 @@ class Seg:
             if c is not skip:
                 c.send(msg)
 
+    def announce_to(self, c, i):
+        """T242: Stand der Kreatur i an einen Client (z. B. wer auf ein totes Tier schoss und es fuer lebendig hielt)."""
+        if self.creatures is not None and isinstance(i, int) and not isinstance(i, bool) and 0 <= i < len(self.creatures.list):
+            c.send({"t": "creatures", "list": [self.creatures.list[i].entry()], "seg": seg_ij(self.key)})
+
+    def announce_all(self, i):
+        """T242: Stand der Kreatur i an ALLE Clients des Segments (Tod und Wiederkehr)."""
+        if self.creatures is not None and 0 <= i < len(self.creatures.list):
+            self.broadcast({"t": "creatures", "list": [self.creatures.list[i].entry()]})
+
     def send_near(self, x, z, msg):
         msg["seg"] = seg_ij(self.key)
         for c in self.clients():
@@ -334,6 +344,9 @@ class Seg:
         t0 = time.perf_counter()
         self.creatures.walls = self.creature_walls()
         entries, events = self.creatures.tick(dt, players, night, lights, repel)
+        for i in self.creatures.announce:   # T242: Wiederkehr an alle
+            self.announce_all(i)
+        self.creatures.announce = []
         self.cpu_s += time.perf_counter() - t0
         self.ticks += 1
         for kind, i, pid in events:
@@ -1374,12 +1387,18 @@ class Handler(socketserver.StreamRequestHandler):
             pz = c.pos["z"] if c.pos else None
             res = sg.creatures.arrow_hit(msg.get("i"), msg.get("dmg"), px, pz)
             if not res["ok"]:
-                c.send({"t": "chit", "ok": False, "i": msg.get("i"), "reason": res["reason"]})
+                if res.get("dead"):   # T242: der Schuetze haelt das Tier fuer lebendig - Antwort mit dead, Stand nachschicken, Logzeile
+                    sys.stderr.write("%s %s: Treffer von %s auf totes Tier %s abgelehnt (0 Schaden)\n" % (time.strftime("%H:%M:%S"), w.name, c.name, msg.get("i")))
+                    sys.stderr.flush()
+                    sg.announce_to(c, msg.get("i"))
+                c.send({"t": "chit", "ok": False, "i": msg.get("i"), "reason": res["reason"], "dead": bool(res.get("dead", False))})
                 return
             out = {"t": "chit", "ok": True, "arrow": True, "i": msg["i"], "hp": res["hp"], "killed": res["killed"], "dodged": bool(res.get("dodged", False)), "by_id": c.id, "x": round(res["x"], 2), "z": round(res["z"], 2)}
             if res["killed"]:
                 out["loot"] = sg.drop_loot(msg["i"], res["x"], res["z"])   # T166
             sg.send_near(res["x"], res["z"], out)
+            if res["killed"]:
+                sg.announce_all(msg["i"])   # T242: auch die Fernen erfahren den Tod (chit geht nur an NEAR_R)
             w.dirty = True   # T188a: Lebenspunkte gehoeren in den Stand (geschrieben mit dem naechsten Speichern)
 
     def loot_take(self, c, msg):
@@ -1420,12 +1439,18 @@ class Handler(socketserver.StreamRequestHandler):
             pz = c.pos["z"] if c.pos else None
             res = sg.creatures.hit(msg.get("i"), msg.get("dmg"), px, pz)
             if not res["ok"]:
-                c.send({"t": "chit", "ok": False, "i": msg.get("i"), "reason": res["reason"]})
+                if res.get("dead"):   # T242: der Schuetze haelt das Tier fuer lebendig - Antwort mit dead, Stand nachschicken, Logzeile
+                    sys.stderr.write("%s %s: Treffer von %s auf totes Tier %s abgelehnt (0 Schaden)\n" % (time.strftime("%H:%M:%S"), w.name, c.name, msg.get("i")))
+                    sys.stderr.flush()
+                    sg.announce_to(c, msg.get("i"))
+                c.send({"t": "chit", "ok": False, "i": msg.get("i"), "reason": res["reason"], "dead": bool(res.get("dead", False))})
                 return
             out = {"t": "chit", "ok": True, "i": msg["i"], "hp": res["hp"], "killed": res["killed"], "dodged": bool(res.get("dodged", False)), "by_id": c.id, "x": round(res["x"], 2), "z": round(res["z"], 2)}
             if res["killed"]:
                 out["loot"] = sg.drop_loot(msg["i"], res["x"], res["z"])   # T166
             sg.send_near(res["x"], res["z"], out)
+            if res["killed"]:
+                sg.announce_all(msg["i"])   # T242: auch die Fernen erfahren den Tod (chit geht nur an NEAR_R)
             w.dirty = True   # T188a: Lebenspunkte gehoeren in den Stand (geschrieben mit dem naechsten Speichern)
 
     # --- Ponys (T134) ---
