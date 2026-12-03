@@ -16,7 +16,7 @@ SPEED_DAY, SPEED_NIGHT, SPEED_CHASE_NIGHT, SPEED_CHASE_DAY = 0.7, 1.8, 3.4, 1.4
 ATTACK_R, ATTACK_CD, STRIKE_REACH = 1.7, 1.3, 1.3
 WINDUP_S, STRIKE_S, RECOVER_S = 0.5, 0.12, 0.25
 STUN_S, KNOCKBACK = 0.6, 1.5
-RESPAWN_S = 300.0
+RESPAWN_S = float(os.environ.get("PW_RESPAWN", "300"))   # T242: Pruefstaende verkuerzen die Wiederkehr
 REACH_HIT = 2.6 + 1.5    # Spieler-Hieb: REACH des Clients + Schlupf fuer Netzverzoegerung und Bewegung
 MAX_DMG = 2
 GRID_N = 19              # 19 x 19 Zellen a 2 m: +-19 m um die Heimat
@@ -328,6 +328,7 @@ class CreatureSim:
         self.list = [Creature(i, d, seed) for i, d in enumerate(entries[:MAX_CREATURES])]
         self.seq = 0
         self.clock = 0.0
+        self.announce = []   # T242: Indizes, deren Wechsel tot <-> lebendig ALLE Spieler des Segments erfahren muessen (nicht nur die in NEAR_R)
         self.groups = {}   # T151: site -> {awake, aggro, away, next_atk}
         for c in self.list:
             if c.guard:
@@ -444,6 +445,7 @@ class CreatureSim:
             if c.state == "dead":
                 c.respawn -= dt   # die Uhr laeuft auch ohne Spieler weiter
                 if c.respawn <= 0.0:
+                    self.announce.append(c.i)   # T242: auch wer fern ist, sieht die Wiederkehr (ein toter Eintrag erscheint sonst nie wieder lebendig)
                     c.x, c.z = c.hx + (0.0 if (c.runner or c.guard or c.wolf or c.giant) else 5.0), c.hz
                     c.hp, c.state, c.atk, c.t, c.cd = c.max_hp(), "rest", "", 2.0, 1.0
                     c.prov, c.home_run = None, False
@@ -843,7 +845,7 @@ class CreatureSim:
             return {"ok": False, "reason": "Schaden muss 1..%d sein" % MAX_DMG}
         c = self.list[i]
         if c.state == "dead":
-            return {"ok": False, "reason": "schon erledigt"}
+            return {"ok": False, "reason": "bereits tot", "dead": True}
         if px is None or _dist(px, pz, c.x, c.z) > REACH_HIT:
             return {"ok": False, "reason": "zu weit weg (%.1f m, hoechstens %.1f)" % (_dist(px, pz, c.x, c.z) if px is not None else -1, REACH_HIT)}
         return self._apply_hit(c, dmg, px, pz, knock=True)
@@ -881,7 +883,7 @@ class CreatureSim:
 
     def _apply_hit(self, c, dmg, px, pz, knock, arrow=False):
         if c.state == "dead":
-            return {"ok": False, "reason": "schon erledigt"}
+            return {"ok": False, "reason": "bereits tot", "dead": True}
         if c.state == "hidden":
             return {"ok": False, "reason": "nicht zu sehen"}   # T153: Wolf bei Tag
         if c.state == "retreat":
