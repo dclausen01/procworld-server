@@ -101,6 +101,17 @@ PAUSE_RING = 1.0
 FEINT_R, FEINT_S = 4.0, 0.4      # Wolf und Steinlaeufer: einmal je Begegnung bei 4 m 0,4 s stehen (Antaeuschen)
 
 
+# T312: Suchen an der letzten Sichtung und Rueckzug bei wenig Leben (gleiche Zahlen wie scripts/creatures.gd). Verliert eine jagende Kreatur den
+# Spieler, laeuft sie zur letzten Sichtung (in ihr Revier geholt, SEEK_IN m vor dem Rand) und sucht dort PROV_SEARCH_S lang (Weg und Suche wie T224).
+# Unter FLEE_FRAC der Leben flieht sie FLEE_S lang vom Spieler weg (Jagdtempo), geht heim und heilt REGEN_HP je REGEN_S bis voll.
+# Waechter (T201/T254) und Riese (zu stolz) fliehen nicht; der Waechter sucht auch nicht (T254: draussen geht er heim).
+SEEK_IN = 1.5
+FLEE_FRAC, FLEE_S = 0.25, 8.0
+REGEN_S, REGEN_HP = 10.0, 1.0
+FLEE_KINDS = ("", "runner", "wolf")
+SEEK_KINDS = ("", "runner", "wolf", "giant")
+
+
 def arc_h01(i, n):
     """T311: deterministische Zahl 0..1 aus Index und Zaehler (gleiche Formel in creatures.gd)."""
     h = (i * 73856093) ^ (n * 19349663) ^ 0x5BD1E995
@@ -142,6 +153,8 @@ class Creature:
         self.home_run = False    # T224: nach dem Aufgeben heim (auch ohne Spieler in der Naehe)
         self.arc_side, self.arc_n, self.arc_next = (1.0 if arc_h01(i, 0) < 0.5 else -1.0), 0, -1.0   # T311: Bogen-Seite, Zaehler, naechster Wechsel
         self.pause, self.n_atk, self.feint, self.feinted = 0.0, 0, 0.0, False   # T311: Pause nach dem Schlag, Angriffe, Antaeuschen
+        self.last_seen = None    # T312: (x, z) wo sie den Spieler zuletzt gesehen hat (solange sie jagt)
+        self.flee, self.fx, self.fz, self.regen, self.regen_t = 0.0, 0.0, 0.0, False, 0.0   # T312: Fluchtzeit, Bedrohung, Heilen
         self.leash_home = False  # T254: Waechter auf dem Heimweg von der Leine (Rueckzugstempo G_RETREAT_X), bis er wieder am Posten steht
         self.state = "rest"      # rest | patrol | chase | stun | dead
         self.atk = ""            # "" | windup | strike | recover
@@ -467,12 +480,14 @@ class CreatureSim:
                     c.x, c.z = c.hx + (0.0 if (c.runner or c.guard or c.wolf or c.giant) else 5.0), c.hz
                     c.hp, c.state, c.atk, c.t, c.cd = c.max_hp(), "rest", "", 2.0, 1.0
                     c.prov, c.home_run, c.leash_home = None, False, False
+                    c.flee, c.regen, c.regen_t, c.last_seen = 0.0, False, 0.0, None   # T312
                     if c.guard:
                         c.state = "idle" if self.groups[c.site]["awake"] else "dormant"
                     c.active = False
                 continue
+            self._regen(c, dt)   # T312: die Heilung laeuft auch ohne Spieler in der Naehe
             near = [p for p in players if _dist(p["x"], p["z"], c.hx, c.hz) <= ACTIVE_R]
-            if c.home_run and c.state != "return":
+            if c.home_run and c.state not in ("return", "flee"):
                 c.home_run = False
             c.active = bool(near) or (c.guard and c.state in ("chase", "return", "retreat")) or c.prov is not None or c.home_run   # T151: ein Waechter kehrt auch heim, wenn keiner zusieht (T201: auch im Rueckzug); T224: gereizt oder auf dem Heimweg danach
             if not c.active:
@@ -482,7 +497,9 @@ class CreatureSim:
                 out.append(c.entry())
                 continue
             if c.giant:
+                was = self._seen_before(c, near)   # T312
                 self._giant(c, dt, near, events)
+                self._seek_after(c, was, near)
                 out.append(c.entry())
                 continue
             if c.wolf and not night:   # T153: tags verborgen, am Platz
@@ -490,10 +507,98 @@ class CreatureSim:
                     c.state, c.atk, c.scent, c.x, c.z = "hidden", "", -1.0, c.hx, c.hz
                     out.append(c.entry())
                 continue
+            if self._flee_step(c, dt, near, night, lights):   # T312
+                out.append(c.entry())
+                continue
+            was = self._seen_before(c, near)   # T312
             # T166: Raeucherwerk wirkt wie Licht, aber nur auf Nachtkreaturen
             self._step(c, dt, near, night, sight, lights + list(repel) if not (c.runner or c.wolf) else lights, events)
+            self._seek_after(c, was, near)   # T312
             out.append(c.entry())
         return out, events
+
+    @staticmethod
+    def _low(c):
+        """T312: so wenig Leben, dass sie flieht (<= FLEE_FRAC, genau 25 % zaehlt)."""
+        return c.kind() in FLEE_KINDS and 0 < c.hp <= FLEE_FRAC * c.max_hp() + EPS
+
+    @staticmethod
+    def _start_flee(c, px, pz):
+        c.state, c.atk, c.flee, c.fx, c.fz = "flee", "", FLEE_S, float(px), float(pz)
+        c.prov, c.path, c.regen, c.home_run, c.pause = None, [], True, True, 0.0
+
+    @staticmethod
+    def _regen(c, dt):
+        """T312: nach einer Flucht 1 HP je 10 s bis voll, sobald sie nicht mehr flieht oder jagt."""
+        if not c.regen or c.state in ("flee", "chase", "dead"):
+            return
+        c.regen_t += dt
+        while c.regen_t >= REGEN_S - EPS:
+            c.regen_t -= REGEN_S
+            c.hp = round(min(c.hp + REGEN_HP, c.max_hp()), 2)
+        if c.hp >= c.max_hp() - EPS:
+            c.regen, c.regen_t = False, 0.0
+
+    def _flee_speed(self, c, night):
+        return W_SPEED if c.wolf else ((R_SPEED_NIGHT if night else R_SPEED_DAY) if c.runner else (SPEED_CHASE_NIGHT if night else SPEED_CHASE_DAY))
+
+    def _flee_step(self, c, dt, near, night, lights):
+        """T312: Flucht und Heimweg danach. Sieht sie mit wenig Leben einen Spieler (Sichtweite), flieht sie erneut statt anzugreifen. True = erledigt."""
+        if c.kind() not in FLEE_KINDS or c.state in ("dead", "hidden", "stun"):
+            return False
+        if c.state != "flee" and self._low(c) and near:
+            p = min(near, key=lambda q: _dist(q["x"], q["z"], c.x, c.z))
+            sight = W_SIGHT if c.wolf else ((R_SIGHT_NIGHT if night else R_SIGHT_DAY) if c.runner else (SIGHT_NIGHT if night else SIGHT_DAY))
+            if _dist(p["x"], p["z"], c.x, c.z) < sight:
+                self._start_flee(c, p["x"], p["z"])
+        if c.state == "flee":
+            if near:   # vor dem naechsten Spieler weg (die Bedrohung wandert mit)
+                p = min(near, key=lambda q: _dist(q["x"], q["z"], c.x, c.z))
+                c.fx, c.fz = float(p["x"]), float(p["z"])
+            ang = math.atan2(c.z - c.fz, c.x - c.fx)
+            spd = self._flee_speed(c, night)
+            for off in (0.0, 0.6, -0.6, 1.2, -1.2, 1.8, -1.8):
+                if c.walk(ang + off, spd * dt, lights):
+                    break
+            c.flee -= dt
+            if c.flee <= EPS:
+                c.state, c.flee, c.home_run = "return", 0.0, True
+            return True
+        if c.state == "return" and c.regen and not c.runner and not c.wolf:   # Nachtkreatur kennt sonst kein "return": heim, dann ruhen
+            d = _dist(c.x, c.z, c.hx, c.hz)
+            if d < 2.0:
+                c.state, c.t, c.home_run = "rest", 2.0, False
+            else:
+                c.walk(math.atan2(c.hz - c.z, c.hx - c.x), (SPEED_NIGHT if night else SPEED_DAY) * dt, lights, (c.hx, c.hz))
+            return True
+        return False
+
+    @staticmethod
+    def _seen_before(c, near):
+        """T312: jagt sie vor dem Schritt (ohne Reiz)?"""
+        return c.kind() in SEEK_KINDS and c.state == "chase" and c.prov is None
+
+    def _seek_after(self, c, was, near):
+        """T312: Jagt sie nach dem Schritt weiter, sah sie den Spieler: Stelle merken. Hat sie ihn in diesem Schritt verloren (Sicht; nicht Wolf im
+        Wasser, nicht Steinlaeufer auf glattem Boden), geht sie zur letzten Sichtung (ins Revier geholt) und sucht dort - ueber den Weg des Reizes (T224)."""
+        if c.kind() in SEEK_KINDS and c.state == "chase" and c.prov is None and near:
+            p = min(near, key=lambda q: _dist(q["x"], q["z"], c.x, c.z))
+            c.last_seen = (float(p["x"]), float(p["z"]))
+            return
+        if not was or c.state in ("chase", "dead", "flee", "stun") or c.last_seen is None:
+            return
+        if c.wolf and c.state == "return":
+            return   # T153: Spur im Wasser verloren - bleibt wie er ist
+        if c.runner and c.state == "return":
+            return   # T150: auf glattem Boden verloren - gibt auf
+        lx, lz = c.last_seen
+        r = min(c.revier_r(), c.gn * GRID_CELL / 2.0) - SEEK_IN
+        dx, dz = lx - c.hx, lz - c.hz
+        d = math.hypot(dx, dz)
+        if d > r:
+            lx, lz = c.hx + dx / d * r, c.hz + dz / d * r
+        c.prov, c.prov_s, c.prov_block, c.path, c.home_run = (lx, lz), -1.0, 0.0, [], False
+        c.state, c.last_seen = "chase", None
 
     def _arc(self, c, dist):
         """T311: seitlicher Versatz (rad) beim Verfolgen; die Seite wechselt alle ARC_SWITCH_MIN..MAX s (Zeitpunkte aus arc_h01)."""
@@ -997,6 +1102,10 @@ class CreatureSim:
         if knock and not c.guard and not c.giant:   # Pfeile stossen nicht zurueck; T153: der Riese wankt nicht
             c.walk(ang, KNOCKBACK, [])
         c.hp = round(c.hp, 2)   # T154: Kommazahlen (4,2 - 3) ohne Rundungsrest
+        if c.state == "flee" or self._low(c):   # T312: flieht (weiter) - kein Betaeuben, kein Reiz, kein Gegenangriff
+            if c.state != "flee":
+                self._start_flee(c, px, pz)
+            return {"ok": True, "hp": c.hp, "killed": False, "x": c.x, "z": c.z}
         if throw:   # T161: Felswurf auf den Schuetzen
             c.state, c.atk, c.at, c.thx, c.thz, c.th_next = "chase", "throw", 0.0, float(px), float(pz), self.clock + TH_CD
         elif c.giant and c.atk == "throw":
