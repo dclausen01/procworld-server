@@ -90,7 +90,22 @@ PROV_REACHED = 2.0
 PROV_BLOCK_S = 1.0
 PROV_LEASH = 0.5
 PROV_LOOK = 1.5
-FAR = {"id": None, "x": 1e9, "z": 1e9}   # T224: Platzhalter-Ziel, wenn eine gereizte Kreatur keinen Spieler in der Naehe hat (nie in Reichweite)
+FAR = {"id": None, "x": 1e9, "z": 1e9}
+# T311: Anlauf im Bogen und Pause nach dem Schlag (gleiche Zahlen und Formeln wie scripts/creatures.gd). Seite und Dauer kommen aus arc_h01 (Index i,
+# Zaehler n) - in Python und GDScript dieselbe Ganzzahl-Rechnung, kein Zufallsgenerator.
+ARC_DEG = 25.0           # seitlicher Versatz beim Verfolgen ...
+ARC_NEAR, ARC_FULL = 5.0, 7.0   # ... unter ARC_NEAR m 0, ab ARC_FULL m voll, dazwischen linear
+ARC_SWITCH_MIN, ARC_SWITCH_MAX = 3.0, 5.0   # Seite wechselt alle 3..5 s
+PAUSE_MIN, PAUSE_MAX = 0.6, 1.2   # nach jedem Schlag so lange Abstand halten und umkreisen (Radius Reichweite + PAUSE_RING)
+PAUSE_RING = 1.0
+FEINT_R, FEINT_S = 4.0, 0.4      # Wolf und Steinlaeufer: einmal je Begegnung bei 4 m 0,4 s stehen (Antaeuschen)
+
+
+def arc_h01(i, n):
+    """T311: deterministische Zahl 0..1 aus Index und Zaehler (gleiche Formel in creatures.gd)."""
+    h = (i * 73856093) ^ (n * 19349663) ^ 0x5BD1E995
+    h = (h * 2654435761) & 0xFFFFFFFF
+    return ((h >> 8) & 0xFFFF) / 65535.0   # T224: Platzhalter-Ziel, wenn eine gereizte Kreatur keinen Spieler in der Naehe hat (nie in Reichweite)
 
 
 def _dist(ax, az, bx, bz):
@@ -125,6 +140,8 @@ class Creature:
         self.prov_s = -1.0       # T224: Restzeit der Suche (< 0: unterwegs)
         self.prov_block = 0.0
         self.home_run = False    # T224: nach dem Aufgeben heim (auch ohne Spieler in der Naehe)
+        self.arc_side, self.arc_n, self.arc_next = (1.0 if arc_h01(i, 0) < 0.5 else -1.0), 0, -1.0   # T311: Bogen-Seite, Zaehler, naechster Wechsel
+        self.pause, self.n_atk, self.feint, self.feinted = 0.0, 0, 0.0, False   # T311: Pause nach dem Schlag, Angriffe, Antaeuschen
         self.leash_home = False  # T254: Waechter auf dem Heimweg von der Leine (Rueckzugstempo G_RETREAT_X), bis er wieder am Posten steht
         self.state = "rest"      # rest | patrol | chase | stun | dead
         self.atk = ""            # "" | windup | strike | recover
@@ -478,6 +495,49 @@ class CreatureSim:
             out.append(c.entry())
         return out, events
 
+    def _arc(self, c, dist):
+        """T311: seitlicher Versatz (rad) beim Verfolgen; die Seite wechselt alle ARC_SWITCH_MIN..MAX s (Zeitpunkte aus arc_h01)."""
+        if c.arc_next < 0.0:
+            c.arc_next = self.clock + ARC_SWITCH_MIN + (ARC_SWITCH_MAX - ARC_SWITCH_MIN) * arc_h01(c.i, 1)
+        while self.clock >= c.arc_next - EPS:
+            c.arc_side, c.arc_n = -c.arc_side, c.arc_n + 1
+            c.arc_next += ARC_SWITCH_MIN + (ARC_SWITCH_MAX - ARC_SWITCH_MIN) * arc_h01(c.i, c.arc_n + 1)
+        k = min(max((dist - ARC_NEAR) / (ARC_FULL - ARC_NEAR), 0.0), 1.0)
+        return c.arc_side * math.radians(ARC_DEG) * k
+
+    @staticmethod
+    def _end_attack(c):
+        """T311: Schlag vorbei -> Pause PAUSE_MIN..MAX (aus arc_h01 je Angriff)."""
+        c.n_atk += 1
+        c.pause = PAUSE_MIN + (PAUSE_MAX - PAUSE_MIN) * arc_h01(c.i, 100 + c.n_atk)
+
+    def _circle(self, c, dt, target, spd, reach, lights):
+        """T311: in der Pause den Spieler umkreisen (Radius reach + PAUSE_RING), Seite wie der Bogen; versperrt -> Seite wechseln. True, solange Pause."""
+        if c.pause <= 0.0:
+            return False
+        c.pause = max(c.pause - dt, 0.0)
+        ring = reach + PAUSE_RING
+        th = math.atan2(c.z - target["z"], c.x - target["x"])
+        th2 = th + c.arc_side * spd * dt / max(ring, 0.5)
+        gx, gz = target["x"] + math.cos(th2) * ring, target["z"] + math.sin(th2) * ring
+        d = _dist(gx, gz, c.x, c.z)
+        if d > 1e-3:
+            if not c.walk(math.atan2(gz - c.z, gx - c.x), min(spd * dt, d), lights, (gx, gz)):
+                c.arc_side = -c.arc_side   # an Wand oder Revierrand: andersherum
+        c.yaw = math.atan2(target["z"] - c.z, target["x"] - c.x)
+        return True
+
+    @staticmethod
+    def _feint(c, dt, dist):
+        """T311: Wolf/Steinlaeufer - einmal je Begegnung bei FEINT_R m FEINT_S s stehen. True, solange er steht."""
+        if c.feint > 0.0:
+            c.feint = max(c.feint - dt, 0.0)
+            return True
+        if not c.feinted and dist <= FEINT_R:
+            c.feinted, c.feint = True, FEINT_S - dt
+            return True
+        return False
+
     def _step(self, c, dt, near, night, sight, lights, events):
         c.cd = max(c.cd - dt, 0.0)
         target = min(near, key=lambda p: _dist(p["x"], p["z"], c.x, c.z)) if near else FAR   # der naechste Spieler wird angegriffen (T224: gereizt ohne Spieler nahe)
@@ -515,9 +575,12 @@ class CreatureSim:
             ang = math.atan2(target["z"] - c.z, target["x"] - c.x)
             c.yaw = ang
             spd = SPEED_CHASE_NIGHT if night else SPEED_CHASE_DAY
-            if dist > ATTACK_R * 0.9:
+            if self._circle(c, dt, target, spd, ATTACK_R, lights):   # T311
+                pass
+            elif dist > ATTACK_R * 0.9:
+                arc = self._arc(c, dist)   # T311
                 for off in (0.0, 0.7, -0.7, 1.4, -1.4):
-                    if c.walk(ang + off, spd * dt, lights, (target["x"], target["z"])):
+                    if c.walk(ang + arc + off, spd * dt, lights, (target["x"], target["z"])):
                         break
             elif c.cd <= 0.0 and not in_light(target["x"], target["z"], lights):
                 c.atk, c.at = "windup", 0.0
@@ -528,6 +591,7 @@ class CreatureSim:
         chasing = c.state == "chase"
         if chasing:
             c.state, c.t = "rest", 1.5
+            c.feinted, c.pause = False, 0.0   # T311: Begegnung vorbei
         c.t -= dt
         if c.t <= 0.0:
             if c.state == "patrol":
@@ -569,6 +633,7 @@ class CreatureSim:
             c.at += dt
             if c.at >= R_RECOVER_S:
                 c.atk, c.at = "", 0.0
+                self._end_attack(c)   # T311
             return
         if c.state == "return":
             dh = _dist(c.hx, c.hz, c.x, c.z)
@@ -591,13 +656,16 @@ class CreatureSim:
             else:
                 c.flat_t = 0.0
             self._prov_seen(c, target)   # T224
+            spd = R_SPEED_NIGHT if night else R_SPEED_DAY
+            if self._circle(c, dt, target, spd, R_JUMP_FROM, lights) or self._feint(c, dt, dist):   # T311
+                return
             if dist <= R_JUMP_FROM:
                 if c.cd <= 0.0 and not in_light(target["x"], target["z"], lights):
                     c.atk, c.at = "windup", 0.0
                 return
-            spd = R_SPEED_NIGHT if night else R_SPEED_DAY
+            arc = self._arc(c, dist)   # T311
             for off in (0.0, 0.7, -0.7, 1.4, -1.4):
-                if c.walk(ang + off, spd * dt, lights, (target["x"], target["z"])):
+                if c.walk(ang + arc + off, spd * dt, lights, (target["x"], target["z"])):
                     break
             return
         if self._prov(c, dt, R_SPEED_NIGHT if night else R_SPEED_DAY, lights):
@@ -605,6 +673,7 @@ class CreatureSim:
         chasing = c.state == "chase"
         if chasing:
             c.state, c.t = "rest", 1.5
+            c.feinted, c.pause = False, 0.0   # T311
         c.flat_t = 0.0
         c.t -= dt
         if c.t <= 0.0:
@@ -656,6 +725,8 @@ class CreatureSim:
                     c.atk, c.at = "recover", 0.0
             elif c.at >= RECOVER_S:
                 c.atk, c.at = "", 0.0
+                self._end_attack(c)   # T311
+                c.pause = min(c.pause, max(c.due - self.clock - dt, 0.0))   # T311: der Takt G_PERIOD (T151) bleibt, die Pause fuellt nur die Luecke
             return
         if c.prov is not None and target is None:   # T224: gereizt, Schuetze ausserhalb des Reviers
             self._prov(c, dt, G_SPEED, [])
@@ -682,9 +753,12 @@ class CreatureSim:
         dist = _dist(target["x"], target["z"], c.x, c.z)
         ang = math.atan2(target["z"] - c.z, target["x"] - c.x)
         c.yaw = ang
-        if dist > G_HIT_R * 0.8:
+        if self._circle(c, dt, target, G_SPEED, G_HIT_R * 0.8 - PAUSE_RING - 0.2, []):   # T311: im Schlagkreis bleiben (Takt G_PERIOD)
+            pass
+        elif dist > G_HIT_R * 0.8:
+            arc = self._arc(c, dist)   # T311
             for off in (0.0, 0.7, -0.7, 1.4, -1.4):
-                if c.walk(ang + off, G_SPEED * dt, [], (target["x"], target["z"])):
+                if c.walk(ang + arc + off, G_SPEED * dt, [], (target["x"], target["z"])):
                     break
         elif self.clock >= c.due - EPS and self.clock >= g["next_atk"] - EPS:
             # Plan nach vorgesehenen Zeitpunkten: das 10-Hz-Raster verschiebt einen Schlag hoechstens um einen Takt, ohne sich aufzusummieren
@@ -720,6 +794,7 @@ class CreatureSim:
                     c.atk, c.at = "recover", 0.0
             elif c.at >= RECOVER_S:
                 c.atk, c.at = "", 0.0
+                self._end_attack(c)   # T311
             return
         if c.state == "return":
             dh = _dist(c.hx, c.hz, c.x, c.z)
@@ -733,9 +808,12 @@ class CreatureSim:
             c.state = "chase"
             ang = math.atan2(target["z"] - c.z, target["x"] - c.x)
             c.yaw = ang
-            if dist > W_BITE_R * 0.85:
+            if self._circle(c, dt, target, W_SPEED, W_BITE_R, lights) or self._feint(c, dt, dist):   # T311
+                pass
+            elif dist > W_BITE_R * 0.85:
+                arc = self._arc(c, dist)   # T311
                 for off in (0.0, 0.6, -0.6, 1.2, -1.2):
-                    if c.walk(ang + off, W_SPEED * dt, lights, (target["x"], target["z"])):
+                    if c.walk(ang + arc + off, W_SPEED * dt, lights, (target["x"], target["z"])):
                         break
             elif c.cd <= 0.0 and not in_light(target["x"], target["z"], lights):
                 c.atk, c.at, c.cd = "windup", 0.0, W_CD
@@ -746,6 +824,7 @@ class CreatureSim:
         chasing = c.state == "chase"
         if chasing:
             c.state, c.t, c.scent = "rest", 1.5, -1.0
+            c.feinted, c.pause = False, 0.0   # T311
         c.t -= dt
         if c.t <= 0.0:
             if c.state == "patrol":
@@ -796,8 +875,9 @@ class CreatureSim:
             ang = math.atan2(target["z"] - c.z, target["x"] - c.x)
             c.yaw = ang
             if dist > GI_TRIGGER:
+                arc = self._arc(c, dist)   # T311: Bogen ja, Pause nein (langsam genug)
                 for off in (0.0, 0.6, -0.6, 1.2, -1.2):
-                    if c.walk(ang + off, GI_SPEED * dt, [], (target["x"], target["z"])):
+                    if c.walk(ang + arc + off, GI_SPEED * dt, [], (target["x"], target["z"])):
                         break
             elif c.cd <= 0.0:
                 c.atk, c.at = "windup", 0.0
@@ -828,6 +908,7 @@ class CreatureSim:
         elif c.atk == "recover":
             if c.at >= RECOVER_S:
                 c.atk, c.at = "", 0.0
+                self._end_attack(c)   # T311
 
     def arrow_hit(self, i, dmg, px, pz):
         """T152: Pfeiltreffer des Schuetzen (px, pz = seine zuletzt gemeldete Position). Gleiche Antwort wie hit()."""

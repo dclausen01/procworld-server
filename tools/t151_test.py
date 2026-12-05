@@ -124,7 +124,7 @@ try:
     e0 = a.last_entry(0)
     dpost = math.hypot(e0[1] - 100.0, e0[2] - 97.5) if e0 else -1
     print("METRIC hub_verlassen reglos nach %s s, Abstand zum Posten %.2f m" % (("%.2f" % t_idle) if t_idle else "nie", dpost))
-    check("45 m entfernt: sofort heim, reglos am Posten nach <= 3 s (T254 ersetzt die 20 s Warten; Waechter stand ~3 m vom Posten)", t_idle is not None and t_idle <= 3.0 and dpost < 0.6, "%s s, %.2f m" % (t_idle, dpost))
+    check("45 m entfernt: sofort heim, reglos am Posten nach <= 5 s (T254 ersetzt die 20 s Warten; Waechter stand 3-4 m vom Posten, T311 umkreist)", t_idle is not None and t_idle <= 5.0 and dpost < 0.6, "%s s, %.2f m" % (t_idle, dpost))
     t1 = time.time()
     time.sleep(3.0)
     still = [e for ts, m in a.of_type("creatures", t1) for e in m["list"] if e[0] in (0, 1) and (e[4] != "idle" or e[5] != "")]

@@ -184,9 +184,10 @@ def run(seed):
             acc["went"] += 1 if r["went"] else 0
             acc["lost"] += 1 if r["lost"] else 0
         straight = mean([w / c for w, c in acc["approach"]])
+        straight_max = max([w / c for w, c in acc["approach"]] or [float("nan")])
         rows.append({
             "kind": kind or "-", "name": name, "n_app": len(acc["approach"]),
-            "straight": straight, "direct": 100.0 * acc["direct"] / acc["mv"] if acc["mv"] else float("nan"),
+            "straight": straight, "straight_max": straight_max, "direct": 100.0 * acc["direct"] / acc["mv"] if acc["mv"] else float("nan"),
             "direct_in": 100.0 * acc["direct_in"] / acc["mv_in"] if acc["mv_in"] else float("nan"),
             "gap": mean(acc["gaps"]), "n_gap": len(acc["gaps"]),
             "melee": 100.0 * acc["melee"] / acc["chase"] if acc["chase"] else float("nan"),
@@ -243,8 +244,8 @@ if __name__ == "__main__":
     tab = table(rows)
     print(tab)
     for r in rows:
-        print("METRIC %s geradheit %.3f direkt %.1f %% (abseits Rand %.1f %%) abstand_angriffe %.2f s nahkampf %.1f %% winkel %.1f grad sichtung %d/%d" % (
-            r["name"], r["straight"], r["direct"], r["direct_in"], r["gap"], r["melee"], r["sep"], r["went"], r["lost"]))
+        print("METRIC %s geradheit %.3f (max %.3f) direkt %.1f %% (abseits Rand %.1f %%) abstand_angriffe %.2f s nahkampf %.1f %% winkel %.1f grad sichtung %d/%d" % (
+            r["name"], r["straight"], r["straight_max"], r["direct"], r["direct_in"], r["gap"], r["melee"], r["sep"], r["went"], r["lost"]))
     print("METRIC Laufzeit %.1f s, Seed %d, %d Begegnungen je Art" % (secs, seed, N_ENC))
     if md:
         Path(md).write_text(tab + "\n")
