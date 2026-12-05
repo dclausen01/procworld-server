@@ -125,6 +125,7 @@ class Creature:
         self.prov_s = -1.0       # T224: Restzeit der Suche (< 0: unterwegs)
         self.prov_block = 0.0
         self.home_run = False    # T224: nach dem Aufgeben heim (auch ohne Spieler in der Naehe)
+        self.leash_home = False  # T254: Waechter auf dem Heimweg von der Leine (Rueckzugstempo G_RETREAT_X), bis er wieder am Posten steht
         self.state = "rest"      # rest | patrol | chase | stun | dead
         self.atk = ""            # "" | windup | strike | recover
         self.t = 2.0
@@ -448,7 +449,7 @@ class CreatureSim:
                     self.announce.append(c.i)   # T242: auch wer fern ist, sieht die Wiederkehr (ein toter Eintrag erscheint sonst nie wieder lebendig)
                     c.x, c.z = c.hx + (0.0 if (c.runner or c.guard or c.wolf or c.giant) else 5.0), c.hz
                     c.hp, c.state, c.atk, c.t, c.cd = c.max_hp(), "rest", "", 2.0, 1.0
-                    c.prov, c.home_run = None, False
+                    c.prov, c.home_run, c.leash_home = None, False, False
                     if c.guard:
                         c.state = "idle" if self.groups[c.site]["awake"] else "dormant"
                     c.active = False
@@ -663,16 +664,21 @@ class CreatureSim:
         if not g["aggro"] or (target is None and c.state == "return"):   # T224: nach dem Aufgeben heim, auch wenn ein anderer noch sucht
             if _dist(c.x, c.z, c.hx, c.hz) > 0.5:
                 c.state = "return"
-                c.walk(math.atan2(c.hz - c.z, c.hx - c.x), min(G_SPEED * dt, _dist(c.x, c.z, c.hx, c.hz)), [], (c.hx, c.hz))
+                spd = G_SPEED * (G_RETREAT_X if c.leash_home else 1.0)   # T254: Heimweg von der Leine mit Rueckzugstempo
+                c.walk(math.atan2(c.hz - c.z, c.hx - c.x), min(spd * dt, _dist(c.x, c.z, c.hx, c.hz)), [], (c.hx, c.hz))
             else:
-                c.state = "idle"
+                c.state, c.leash_home = "idle", False
             return
         c.state = "chase"
         if target is None:
-            if _dist(c.x, c.z, g["gx"], g["gz"]) >= G_AGGRO_R - G_EDGE:   # T201: an der Grenze sofort umdrehen
+            c.leash_home = True   # T254: kein Spieler im Revier -> heim, nicht stehen bleiben (G_LEAVE_S laeuft in der Gruppe weiter)
+            if _dist(c.x, c.z, g["gx"], g["gz"]) >= G_AGGRO_R - G_EDGE:   # T201: an der Grenze sofort umdrehen (2 s, Treffer prallen ab)
                 c.state, c.t = "retreat", G_RETREAT_S
-                self._guard(c, dt, players, events)
-            return   # sonst stehen bleiben und warten (G_LEAVE_S laeuft in der Gruppe)
+            else:
+                c.state = "return"
+            self._guard(c, dt, players, events)
+            return
+        c.leash_home = False
         dist = _dist(target["x"], target["z"], c.x, c.z)
         ang = math.atan2(target["z"] - c.z, target["x"] - c.x)
         c.yaw = ang
@@ -938,6 +944,7 @@ class CreatureSim:
         if c.guard:
             g = self.groups[c.site]
             c.state, c.t = ("retreat" if leash else "return"), G_RETREAT_S
+            c.leash_home = True   # T254: Heimweg nach dem Reiz mit Rueckzugstempo (sonst > 25 s von der Leine)
             if not any(o.prov is not None for o in self.list if o.guard and o.site == c.site) and not any(
                     _dist(p["x"], p["z"], g["gx"], g["gz"]) <= G_AGGRO_R for p in self._players):
                 g["aggro"], g["away"] = False, 0.0

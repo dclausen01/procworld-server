@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """T151: Ruinenwaechter im Hub. Zwei Bot-Clients (Anna, Ben) an einem eigenen Hub: vor dem Nehmen keine Angriffe, guard_wake weckt (fuer alle),
-2 Schaden je Schlag nur im Kegel, Takt 2,5 s je Waechter, zwei Waechter nie in derselben Sekunde, 45 m / 20 s -> reglos am Posten,
+2 Schaden je Schlag nur im Kegel, Takt 2,5 s je Waechter, zwei Waechter nie in derselben Sekunde, 45 m -> sofort heim, reglos am Posten (T254; frueher 20 s Warten),
 Hieb weckt, Wachzustand aus creature_init. Aufruf: t151_test.py"""
 import math
 import os
@@ -110,7 +110,7 @@ try:
     ea, eb = a.last_entry(0), b.last_entry(0)
     check("beide Clients sehen denselben Waechter-Zustand (Ben ohne eigenen Fund)", ea is not None and eb is not None and ea[4] == eb[4] and ea[4] in ("chase", "stun"), "Anna %s, Ben %s" % (ea and ea[4], eb and eb[4]))
 
-    # ---- beide gehen auf 45 m: nach 20 s reglos ----
+    # ---- beide gehen auf 45 m: sofort heim und reglos (T254) ----
     a.x, a.z = 145.0, 100.0
     b.x, b.z = 100.0, 145.0
     t_out = time.time()
@@ -124,7 +124,7 @@ try:
     e0 = a.last_entry(0)
     dpost = math.hypot(e0[1] - 100.0, e0[2] - 97.5) if e0 else -1
     print("METRIC hub_verlassen reglos nach %s s, Abstand zum Posten %.2f m" % (("%.2f" % t_idle) if t_idle else "nie", dpost))
-    check("45 m entfernt: nach 20 s wieder reglos am Posten (20 .. 21 s, Rueckweg ~0 m)", t_idle is not None and 19.8 <= t_idle <= 21.0 and dpost < 0.6, "%s s, %.2f m" % (t_idle, dpost))
+    check("45 m entfernt: sofort heim, reglos am Posten nach <= 3 s (T254 ersetzt die 20 s Warten; Waechter stand ~3 m vom Posten)", t_idle is not None and t_idle <= 3.0 and dpost < 0.6, "%s s, %.2f m" % (t_idle, dpost))
     t1 = time.time()
     time.sleep(3.0)
     still = [e for ts, m in a.of_type("creatures", t1) for e in m["list"] if e[0] in (0, 1) and (e[4] != "idle" or e[5] != "")]
