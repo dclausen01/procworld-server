@@ -506,10 +506,13 @@ class CreatureSim:
         return c.arc_side * math.radians(ARC_DEG) * k
 
     @staticmethod
-    def _end_attack(c):
-        """T311: Schlag vorbei -> Pause PAUSE_MIN..MAX (aus arc_h01 je Angriff)."""
+    def _end_attack(c, target=None):
+        """T311: Schlag vorbei -> Pause PAUSE_MIN..MAX (aus arc_h01 je Angriff). Steht eine Wand zwischen ihr und dem Ziel, keine Pause: Umkreisen
+        hinter einer Wand hilft nicht, sie bleibt an der Stelle (T223)."""
         c.n_atk += 1
         c.pause = PAUSE_MIN + (PAUSE_MAX - PAUSE_MIN) * arc_h01(c.i, 100 + c.n_atk)
+        if target is None or target.get("id") is None or c.walled(target["x"], target["z"]):
+            c.pause = 0.0
 
     def _circle(self, c, dt, target, spd, reach, lights):
         """T311: in der Pause den Spieler umkreisen (Radius reach + PAUSE_RING), Seite wie der Bogen; versperrt -> Seite wechseln. True, solange Pause."""
@@ -633,7 +636,7 @@ class CreatureSim:
             c.at += dt
             if c.at >= R_RECOVER_S:
                 c.atk, c.at = "", 0.0
-                self._end_attack(c)   # T311
+                self._end_attack(c, target)   # T311
             return
         if c.state == "return":
             dh = _dist(c.hx, c.hz, c.x, c.z)
@@ -725,7 +728,7 @@ class CreatureSim:
                     c.atk, c.at = "recover", 0.0
             elif c.at >= RECOVER_S:
                 c.atk, c.at = "", 0.0
-                self._end_attack(c)   # T311
+                self._end_attack(c, target)   # T311
                 c.pause = min(c.pause, max(c.due - self.clock - dt, 0.0))   # T311: der Takt G_PERIOD (T151) bleibt, die Pause fuellt nur die Luecke
             return
         if c.prov is not None and target is None:   # T224: gereizt, Schuetze ausserhalb des Reviers
@@ -794,7 +797,7 @@ class CreatureSim:
                     c.atk, c.at = "recover", 0.0
             elif c.at >= RECOVER_S:
                 c.atk, c.at = "", 0.0
-                self._end_attack(c)   # T311
+                self._end_attack(c, target)   # T311
             return
         if c.state == "return":
             dh = _dist(c.hx, c.hz, c.x, c.z)
@@ -908,7 +911,7 @@ class CreatureSim:
         elif c.atk == "recover":
             if c.at >= RECOVER_S:
                 c.atk, c.at = "", 0.0
-                self._end_attack(c)   # T311
+                self._end_attack(c, target)   # T311
 
     def arrow_hit(self, i, dmg, px, pz):
         """T152: Pfeiltreffer des Schuetzen (px, pz = seine zuletzt gemeldete Position). Gleiche Antwort wie hit()."""
