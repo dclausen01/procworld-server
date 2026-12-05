@@ -112,11 +112,30 @@ FLEE_KINDS = ("", "runner", "wolf")
 SEEK_KINDS = ("", "runner", "wolf", "giant")
 
 
+# T313: Gruppen. Jagende Kreaturen derselben Art im Umkreis PACK_R um denselben Spieler bilden eine Gruppe (Waechter haben ihre eigene, T151; der
+# Riese ist allein). Einer greift an, bis zu PACK_ACTIVE - 1 umkreisen ihn im Abstand Reichweite + FLANK_RING auf gleich verteilten Plaetzen (2: 180,
+# 3: je 120 Grad), weitere warten weiter aussen (+ WAIT_RING) ohne Angriff. Die Angreiferrolle wechselt alle PACK_SWITCH_MIN..MAX s auf den Naechsten,
+# sofort (naechster Takt), wenn der Angreifer getroffen wird.
+PACK_R = 20.0
+PACK_ACTIVE = 3
+FLANK_RING, WAIT_RING = 2.0, 4.0
+PACK_SWITCH_MIN, PACK_SWITCH_MAX = 4.0, 6.0
+PACK_KINDS = ("", "runner", "wolf")
+PACK_ANCHOR_RATE = math.radians(90.0)   # Grad/s, die der Platzanker dem Angreifer folgt
+FLANK_X = 1.75                          # Flankierer laufen ihren Platz etwas schneller an als die Jagd
+
+
 def arc_h01(i, n):
     """T311: deterministische Zahl 0..1 aus Index und Zaehler (gleiche Formel in creatures.gd)."""
     h = (i * 73856093) ^ (n * 19349663) ^ 0x5BD1E995
     h = (h * 2654435761) & 0xFFFFFFFF
     return ((h >> 8) & 0xFFFF) / 65535.0   # T224: Platzhalter-Ziel, wenn eine gereizte Kreatur keinen Spieler in der Naehe hat (nie in Reichweite)
+
+
+def ang_diff(a, b):
+    """T313: kleinster Winkelabstand (0..pi)."""
+    d = (a - b) % math.tau
+    return min(d, math.tau - d)
 
 
 def _dist(ax, az, bx, bz):
@@ -155,6 +174,7 @@ class Creature:
         self.pause, self.n_atk, self.feint, self.feinted = 0.0, 0, 0.0, False   # T311: Pause nach dem Schlag, Angriffe, Antaeuschen
         self.last_seen = None    # T312: (x, z) wo sie den Spieler zuletzt gesehen hat (solange sie jagt)
         self.flee, self.fx, self.fz, self.regen, self.regen_t = 0.0, 0.0, 0.0, False, 0.0   # T312: Fluchtzeit, Bedrohung, Heilen
+        self.role, self.slot, self.pack = "", 0.0, None   # T313: "" (allein) | atk | flank | wait; Platz (Winkel um den Spieler)
         self.leash_home = False  # T254: Waechter auf dem Heimweg von der Leine (Rueckzugstempo G_RETREAT_X), bis er wieder am Posten steht
         self.state = "rest"      # rest | patrol | chase | stun | dead
         self.atk = ""            # "" | windup | strike | recover
@@ -290,7 +310,7 @@ class Creature:
     def revier_r(self):
         return R_REVIER if self.runner else (G_AGGRO_R if self.guard else (W_REVIER if self.wolf else (GI_REVIER if self.giant else REVIER_R)))
 
-    def walk(self, ang, dist, lights, goal=None):
+    def walk(self, ang, dist, lights, goal=None, extra=0.0):
         if goal is not None:
             ang = self.steer(ang, goal[0], goal[1])
         tx, tz = self.x + math.cos(ang) * dist, self.z + math.sin(ang) * dist
@@ -298,7 +318,7 @@ class Creature:
         walled = math.hypot(nx - tx, nz - tz) > 1e-4   # an einem Modul geglitten
         offx, offz = nx - self.hx, nz - self.hz
         r = math.hypot(offx, offz)
-        rr = self.revier_r()
+        rr = self.revier_r() + extra   # T313: Flankierer duerfen um ihren Ring ueber den Rand (wie der Angreifer mit seiner Reichweite)
         if r > rr:   # am Rand des Reviers entlang gleiten
             nx, nz = self.hx + offx / r * rr, self.hz + offz / r * rr
         if not self.walkable(nx, nz):
@@ -359,6 +379,8 @@ class CreatureSim:
         self.list = [Creature(i, d, seed) for i, d in enumerate(entries[:MAX_CREATURES])]
         self.seq = 0
         self.clock = 0.0
+        self.packs = {}      # T313: (Spieler-id, Art) -> {atk: Index, next: Uhr, n: Wechsel}
+        self.role_log = []   # T313: (Uhr, Spieler-id, Art, Index des neuen Angreifers, Grund neu|zeit|treffer|weg) - Rollenwechsel
         self.announce = []   # T242: Indizes, deren Wechsel tot <-> lebendig ALLE Spieler des Segments erfahren muessen (nicht nur die in NEAR_R)
         self.groups = {}   # T151: site -> {awake, aggro, away, next_atk}
         for c in self.list:
@@ -472,6 +494,8 @@ class CreatureSim:
         sight = SIGHT_NIGHT if night else SIGHT_DAY
         self.clock += dt
         self._groups_tick(dt, players)
+        self._dt = dt
+        self._packs_tick(players)   # T313
         for c in self.list:
             if c.state == "dead":
                 c.respawn -= dt   # die Uhr laeuft auch ohne Spieler weiter
@@ -516,6 +540,105 @@ class CreatureSim:
             self._seek_after(c, was, near)   # T312
             out.append(c.entry())
         return out, events
+
+    def _packs_tick(self, players):
+        """T313: Gruppen je (Spieler, Art) bilden und Rollen vergeben. Mitglieder: jagend, ohne Reiz/Flucht, naechster Spieler ist dieser, <= PACK_R."""
+        for c in self.list:
+            c.role = ""
+        if not players:
+            self.packs = {}
+            return
+        members = {}
+        for c in self.list:
+            if c.kind() not in PACK_KINDS or c.state != "chase" or c.prov is not None:
+                continue
+            p = min(players, key=lambda q: _dist(q["x"], q["z"], c.x, c.z))
+            if _dist(p["x"], p["z"], c.x, c.z) <= PACK_R:
+                members.setdefault((p.get("id"), c.kind()), (p, []))[1].append(c)
+        alive = {}
+        for key, (p, cs_) in members.items():
+            if len(cs_) < 2:
+                continue
+            cs_.sort(key=lambda c: (_dist(p["x"], p["z"], c.x, c.z), c.i))
+            g = self.packs.get(key) or {"atk": -1, "next": -1.0, "n": 0}
+            idx = [c.i for c in cs_]
+            why = "neu" if g["atk"] < 0 else ("weg" if g["atk"] not in idx[:PACK_ACTIVE] else ("treffer" if g.get("hit") else "zeit"))
+            if why != "zeit" or self.clock >= g["next"] - EPS:
+                new = idx[0] if why in ("neu", "weg") else next(i for i in idx if i != g["atk"])   # der Naechste (nach Zeit/Treffer: der Naechste der anderen)
+                g["atk"], g["hit"] = new, False
+                g["n"] += 1
+                g["next"] = self.clock + PACK_SWITCH_MIN + (PACK_SWITCH_MAX - PACK_SWITCH_MIN) * arc_h01(new + 1000, g["n"])
+                self.role_log.append((round(self.clock, 2), key[0], key[1], new, why))
+                del self.role_log[:-200]
+            alive[key] = g
+            a = self.list[g["atk"]]
+            a.role = "atk"
+            th_now = math.atan2(a.z - p["z"], a.x - p["x"])
+            if g.get("th") is None or g.get("th_atk") != a.i:   # neuer Angreifer: Anker auf ihn
+                g["th"], g["th_atk"] = th_now, a.i
+            else:   # Anker folgt dem Angreifer langsam (sein Bogen und sein Umkreisen sollen die Plaetze nicht hin und her werfen)
+                dth = (th_now - g["th"] + math.pi) % math.tau - math.pi
+                lim = PACK_ANCHOR_RATE * self._dt
+                g["th"] += max(-lim, min(lim, dth))
+            th_a = g["th"]
+            act = [c for c in cs_[:PACK_ACTIVE] if c is not a]
+            k = len(act)
+            slots = [th_a + math.tau * (j + 1) / (k + 1) for j in range(k)]
+            if k == 2:   # Zuordnung mit dem kuerzeren Weg (jeder bleibt auf seiner Seite, kein Tausch quer durch)
+                cur = [math.atan2(c.z - p["z"], c.x - p["x"]) for c in act]
+                if ang_diff(cur[0], slots[0]) + ang_diff(cur[1], slots[1]) > ang_diff(cur[0], slots[1]) + ang_diff(cur[1], slots[0]):
+                    slots.reverse()
+            for c, sl in zip(act, slots):
+                c.role, c.slot, c.pack = "flank", sl, key
+            for c in cs_[PACK_ACTIVE:]:
+                c.role, c.slot, c.pack = "wait", math.atan2(c.z - p["z"], c.x - p["x"]), key
+        self.packs = alive
+
+    def _flank(self, c, dt, target, spd, reach, lights):
+        """T313: Flankierer/Wartende: zum Platz auf dem Ring um den Spieler, Blick zum Spieler, kein Angriff. True, wenn die Rolle das uebernimmt."""
+        if c.role not in ("flank", "wait") or c.walled(target["x"], target["z"]):   # hinter einer Wand: erst herum wie ohne Gruppe (T223)
+            return False
+        ring = reach + (FLANK_RING if c.role == "flank" else WAIT_RING)
+        px, pz = target["x"], target["z"]
+        rr = c.revier_r() + ring
+        br = c.body_r()
+
+        def free(th):   # Platz innerhalb Revier + Ring und vom Spieler aus nicht hinter einer Wand (T223)
+            gx_, gz_ = px + math.cos(th) * ring, pz + math.sin(th) * ring
+            return _dist(gx_, gz_, c.hx, c.hz) <= rr and not (c.walls.boxes and c.walls.line_blocked(px, pz, gx_, gz_, br))
+
+        slot = c.slot
+        if not free(slot):   # naechster freie Platz auf dem Ring; keiner frei: wie ohne Gruppe
+            slot = next((slot + math.radians(d) * sg for d in range(10, 181, 10) for sg in (1, -1) if free(slot + math.radians(d) * sg)), None)
+            if slot is None:
+                return False
+        # auf dem Ring zum Platz (nicht quer durch den Spieler): Zielpunkt hoechstens einen Schritt weiter um den Kreis
+        cur = math.atan2(c.z - pz, c.x - px)
+        rc = max(_dist(c.x, c.z, px, pz), 0.1)
+        dth = (slot - cur + math.pi) % math.tau - math.pi
+        a = self.list[self.packs[c.pack]["atk"]] if c.pack in self.packs else None
+        if a is not None and c.role == "flank":   # nicht am Angreifer vorbei: liegt er auf dem kurzen Weg, den langen nehmen
+            da = (math.atan2(a.z - pz, a.x - px) - cur + math.pi) % math.tau - math.pi
+            if da * dth > 0 and abs(da) < abs(dth):
+                dth -= math.copysign(math.tau, dth)
+        spd *= FLANK_X
+        step = max(spd * dt * 1.5 / ring, min(abs(dth), 1.2) if rc > ring + 2.0 else 0.0)   # aus der Ferne schon zum Platz hin (bis 70 Grad vor), nah um den Kreis
+        th = cur + max(-step, min(step, dth))
+        gx, gz = px + math.cos(th) * ring, pz + math.sin(th) * ring
+        d = _dist(gx, gz, c.x, c.z)
+        if d > 0.05:
+            ang = math.atan2(gz - c.z, gx - c.x)
+            for off in (0.0, 0.7, -0.7, 1.4, -1.4):
+                if c.walk(ang + off, min(spd * dt, d), lights, (gx, gz), ring):
+                    break
+        c.yaw = math.atan2(target["z"] - c.z, target["x"] - c.x)
+        return True
+
+    def pack_hit(self, c):
+        """T313: der Angreifer wurde getroffen - beim naechsten Takt rueckt der Naechste nach."""
+        for g in self.packs.values():
+            if g["atk"] == c.i:
+                g["hit"] = True
 
     @staticmethod
     def _low(c):
@@ -626,7 +749,7 @@ class CreatureSim:
         c.pause = max(c.pause - dt, 0.0)
         ring = reach + PAUSE_RING
         th = math.atan2(c.z - target["z"], c.x - target["x"])
-        th2 = th + c.arc_side * spd * dt / max(ring, 0.5)
+        th2 = th + (0.0 if c.role == "atk" else c.arc_side * spd * dt / max(ring, 0.5))   # T313: in der Gruppe umkreisen die Flankierer, der Angreifer tritt nur zurueck
         gx, gz = target["x"] + math.cos(th2) * ring, target["z"] + math.sin(th2) * ring
         d = _dist(gx, gz, c.x, c.z)
         if d > 1e-3:
@@ -683,7 +806,7 @@ class CreatureSim:
             ang = math.atan2(target["z"] - c.z, target["x"] - c.x)
             c.yaw = ang
             spd = SPEED_CHASE_NIGHT if night else SPEED_CHASE_DAY
-            if self._circle(c, dt, target, spd, ATTACK_R, lights):   # T311
+            if self._flank(c, dt, target, spd, ATTACK_R, lights) or self._circle(c, dt, target, spd, ATTACK_R, lights):   # T313 / T311
                 pass
             elif dist > ATTACK_R * 0.9:
                 arc = self._arc(c, dist)   # T311
@@ -765,7 +888,7 @@ class CreatureSim:
                 c.flat_t = 0.0
             self._prov_seen(c, target)   # T224
             spd = R_SPEED_NIGHT if night else R_SPEED_DAY
-            if self._circle(c, dt, target, spd, R_JUMP_FROM, lights) or self._feint(c, dt, dist):   # T311
+            if self._flank(c, dt, target, spd, R_JUMP_FROM, lights) or self._circle(c, dt, target, spd, R_JUMP_FROM, lights) or self._feint(c, dt, dist):   # T313 / T311
                 return
             if dist <= R_JUMP_FROM:
                 if c.cd <= 0.0 and not in_light(target["x"], target["z"], lights):
@@ -916,7 +1039,7 @@ class CreatureSim:
             c.state = "chase"
             ang = math.atan2(target["z"] - c.z, target["x"] - c.x)
             c.yaw = ang
-            if self._circle(c, dt, target, W_SPEED, W_BITE_R, lights) or self._feint(c, dt, dist):   # T311
+            if self._flank(c, dt, target, W_SPEED, W_BITE_R, lights) or self._circle(c, dt, target, W_SPEED, W_BITE_R, lights) or self._feint(c, dt, dist):   # T313 / T311
                 pass
             elif dist > W_BITE_R * 0.85:
                 arc = self._arc(c, dist)   # T311
@@ -1095,6 +1218,7 @@ class CreatureSim:
                 if o.guard and o.site == c.site and o.state == "dormant":
                     o.state = "idle"
         c.hp -= dmg
+        self.pack_hit(c)   # T313
         if c.hp <= 0:
             c.hp, c.state, c.atk, c.respawn = 0, "dead", "", RESPAWN_S
             return {"ok": True, "hp": 0, "killed": True, "x": c.x, "z": c.z}

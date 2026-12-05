@@ -8,8 +8,13 @@ Messgroessen je Art:
     zusaetzlich nur abseits des Revierrands (am Rand gleitet die Kreatur an der Grenze entlang - krumm, aber kein Bogen)
   2 Zeit zwischen zwei Angriffen (Beginn zu Beginn, je Kreatur) und Anteil der Verfolgungszeit im Nahkampfabstand (Reichweite + 0,5 m)
   3 Winkelverteilung: kleinster Winkelabstand zweier Angreifer um den Spieler (beide verfolgend, <= 8 m)
+  3b (T313) dasselbe nur, solange der Spieler im Revier der Angreifer steht (draussen haengen alle am Revierrand auf einer Seite - Geometrie, keine KI)
+     und nur Takte, in denen alle drei Kreaturen dabei sind (Abnahme T313: "Winkelabstand der drei")
+  3c (T313) Treffer je Sekunde: hoechste Zahl verschiedener Kreaturen, die den Spieler in einem gleitenden 1-s-Fenster treffen (cdamage/cblock), und Anteil der
+     Sekunden mit Treffern, in denen es hoechstens 2 sind; Rollenwechsel (Abstand zweier Wechsel derselben Gruppe, aus CreatureSim.role_log, falls vorhanden)
   4 Sichtverlust: Anteil Begegnungen, in denen eine Kreatur zur letzten Sichtung laeuft (<= 2,5 m oder halbe Strecke dorthin)
-Aufruf: ai_metrics.py [--md DATEI] [--seed N] [--selbsttest]. Deterministisch (gleicher Seed -> gleiche Tabelle). PW_DODGE spielt keine Rolle (kein Pfeil)."""
+Aufruf: ai_metrics.py [--md DATEI] [--seed N] [--selbsttest] (--selbsttest nur am geraden Stand T310 aussagekraeftig: seit T311 laufen die Kreaturen
+schon im Bogen, ein zusaetzlicher Bogen senkt die direkte Linie nicht mehr um 30 Punkte). Deterministisch (gleicher Seed -> gleiche Tabelle). PW_DODGE spielt keine Rolle (kein Pfeil)."""
 import math
 import os
 import random
@@ -69,6 +74,9 @@ def encounter(kind, seed):
     chase_ticks = melee_ticks = 0
     atk_t = [[] for _ in range(n)]
     seps = []
+    seps_in = []
+    seps3 = []                    # T313: nur Takte, in denen alle drei dabei sind
+    hits = []                     # (Zeit, Kreatur) - cdamage/cblock am Spieler
     t = 0.0
     phase = "anlauf"
     ph_t = 0.0
@@ -117,8 +125,12 @@ def encounter(kind, seed):
         if phase == "verloren" and ph_t > 10.0:
             phase = "ende"
             break
-        sim.tick(DT, [p], True, [])
+        res = sim.tick(DT, [p], True, [])
+        evs = res[1] if isinstance(res, tuple) and len(res) > 1 else []
         t += DT
+        for ev in evs:
+            if len(ev) >= 3 and ev[0] in ("cdamage", "cblock") and ev[2] == p["id"]:
+                hits.append((t, ev[1]))
         for k, c in enumerate(sim.list):
             dx, dz = c.x - prev[k][0], c.z - prev[k][1]
             m = math.hypot(dx, dz)
@@ -133,6 +145,8 @@ def encounter(kind, seed):
                     melee_ticks += 1
                 if chase0[k] is None:
                     chase0[k] = (prev[k][0], prev[k][1])
+                if getattr(c, "role", "") in ("flank", "wait"):
+                    done_app[k] = True   # T313: Flankierer laufen absichtlich im Kreis - kein Anlauf, wird nicht gezaehlt
                 if not done_app[k]:
                     path[k] += m
                     if dpl <= REACH[kind]:
@@ -151,9 +165,15 @@ def encounter(kind, seed):
             prev[k] = (c.x, c.z)
         # Winkelverteilung: Angreifer (verfolgend, <= PACK_R) um den Spieler
         if phase != "verloren":
-            angs = [math.atan2(c.z - p["z"], c.x - p["x"]) for c in sim.list if c.state == "chase" and math.hypot(c.x - p["x"], c.z - p["z"]) <= PACK_R]
+            pk = [c for c in sim.list if c.state == "chase" and math.hypot(c.x - p["x"], c.z - p["z"]) <= PACK_R]
+            angs = [math.atan2(c.z - p["z"], c.x - p["x"]) for c in pk]
             if len(angs) >= 2:
-                seps.append(min(math.degrees(ang_diff(angs[i], angs[j])) for i in range(len(angs)) for j in range(i + 1, len(angs))))
+                sep = min(math.degrees(ang_diff(angs[i], angs[j])) for i in range(len(angs)) for j in range(i + 1, len(angs)))
+                seps.append(sep)
+                if all(math.hypot(p["x"] - c.hx, p["z"] - c.hz) <= c.revier_r() for c in pk):
+                    seps_in.append(sep)
+                    if len(pk) >= 3:
+                        seps3.append(sep)
         # Sichtverlust: laeuft eine Kreatur zur letzten Sichtung?
         if phase == "verloren" and last_seen is not None:
             ds = [math.hypot(c.x - last_seen[0], c.z - last_seen[1]) for c in sim.list if c.state != "dead"]
@@ -162,7 +182,23 @@ def encounter(kind, seed):
             elif any(d <= 2.5 or (g > 2.5 and d <= g * 0.5) for d, g in zip(ds, gap0)):
                 went = True
     gaps = [b - a for ts in atk_t for a, b in zip(ts, ts[1:])]
-    return {"approach": approach, "mv": mv_ticks, "direct": direct_ticks, "mv_in": mv_in, "direct_in": direct_in, "chase": chase_ticks, "melee": melee_ticks, "gaps": gaps, "seps": seps,
+    hit_max, hit_secs, hit_ok = 0, 0, 0
+    for k in range(int(t) + 1):   # Sekundenfenster [k, k+1) und gleitend (Start bei jedem Treffer)
+        inwin = {i for (th, i) in hits if k <= th < k + 1}
+        if inwin:
+            hit_secs += 1
+            hit_ok += 1 if len(inwin) <= 2 else 0
+    for th0, _ in hits:
+        hit_max = max(hit_max, len({i for (th, i) in hits if th0 <= th < th0 + 1.0 - 1e-9}))
+    log = getattr(sim, "role_log", [])
+    switches = []
+    last = {}
+    for e in log:   # (Uhr, Spieler, Art, Index, Grund): Takt nur zwischen zwei Wechseln derselben Gruppe, deren zweiter nach Zeit kam
+        clk, key, why = e[0], (e[1], e[2]), (e[4] if len(e) > 4 else "zeit")
+        if key in last and why == "zeit":
+            switches.append(clk - last[key])
+        last[key] = clk
+    return {"seps3": seps3, "seps_in": seps_in, "hit_max": hit_max, "hit_secs": hit_secs, "hit_ok": hit_ok, "switches": switches,"approach": approach, "mv": mv_ticks, "direct": direct_ticks, "mv_in": mv_in, "direct_in": direct_in, "chase": chase_ticks, "melee": melee_ticks, "gaps": gaps, "seps": seps,
             "went": went, "lost": lost_t is not None}
 
 
@@ -173,7 +209,7 @@ def mean(xs):
 def run(seed):
     rows = []
     for kind, name in KINDS:
-        acc = {"approach": [], "mv": 0, "direct": 0, "mv_in": 0, "direct_in": 0, "chase": 0, "melee": 0, "gaps": [], "seps": [], "went": 0, "lost": 0}
+        acc = {"seps3": [], "seps_in": [], "hit_max": 0, "hit_secs": 0, "hit_ok": 0, "switches": [], "approach": [], "mv": 0, "direct": 0, "mv_in": 0, "direct_in": 0, "chase": 0, "melee": 0, "gaps": [], "seps": [], "went": 0, "lost": 0}
         for e in range(N_ENC):
             r = encounter(kind, seed * 7919 + e * 31 + len(kind))
             acc["approach"] += r["approach"]
@@ -181,6 +217,12 @@ def run(seed):
                 acc[key] += r[key]
             acc["gaps"] += r["gaps"]
             acc["seps"] += r["seps"]
+            acc["seps_in"] += r["seps_in"]
+            acc["seps3"] += r["seps3"]
+            acc["switches"] += r["switches"]
+            acc["hit_max"] = max(acc["hit_max"], r["hit_max"])
+            acc["hit_secs"] += r["hit_secs"]
+            acc["hit_ok"] += r["hit_ok"]
             acc["went"] += 1 if r["went"] else 0
             acc["lost"] += 1 if r["lost"] else 0
         straight = mean([w / c for w, c in acc["approach"]])
@@ -193,6 +235,10 @@ def run(seed):
             "melee": 100.0 * acc["melee"] / acc["chase"] if acc["chase"] else float("nan"),
             "sep": mean(acc["seps"]), "n_sep": len(acc["seps"]),
             "went": acc["went"], "lost": acc["lost"],
+            "sep3": mean(acc["seps3"]), "n_sep3": len(acc["seps3"]),
+            "sep_in": mean(acc["seps_in"]), "n_sep_in": len(acc["seps_in"]), "hit_max": acc["hit_max"],
+            "hit_ok": 100.0 * acc["hit_ok"] / acc["hit_secs"] if acc["hit_secs"] else float("nan"), "hit_secs": acc["hit_secs"],
+            "sw": acc["switches"],
         })
     return rows
 
@@ -224,7 +270,7 @@ if __name__ == "__main__":
         # erhoehen - sonst misst der Stand nichts. Danach wieder Original (gleiche Tabelle wie ohne --selbsttest).
         base = run(seed)
         orig = cs.Creature.walk
-        cs.Creature.walk = lambda self, ang, dist, lights, goal=None: orig(self, ang + (0.436 if goal is not None else 0.0), dist, lights, goal)
+        cs.Creature.walk = lambda self, ang, dist, lights, goal=None, *a: orig(self, ang + (0.436 if goal is not None else 0.0), dist, lights, goal, *a)
         bent = run(seed)
         cs.Creature.walk = orig
         fails = 0
@@ -246,6 +292,10 @@ if __name__ == "__main__":
     for r in rows:
         print("METRIC %s geradheit %.3f (max %.3f) direkt %.1f %% (abseits Rand %.1f %%) abstand_angriffe %.2f s nahkampf %.1f %% winkel %.1f grad sichtung %d/%d" % (
             r["name"], r["straight"], r["straight_max"], r["direct"], r["direct_in"], r["gap"], r["melee"], r["sep"], r["went"], r["lost"]))
+        sw = r["sw"]
+        print("METRIC %s winkel_drei %.1f grad (n=%d) winkel_im_revier %.1f grad (n=%d) treffer_max %d je s, <=2 in %.1f %% von %d s, rollenwechsel %s" % (
+            r["name"], r["sep3"], r["n_sep3"], r["sep_in"], r["n_sep_in"], r["hit_max"], r["hit_ok"], r["hit_secs"],
+            ("%d, %.2f-%.2f s" % (len(sw), min(sw), max(sw))) if sw else "keine"))
     print("METRIC Laufzeit %.1f s, Seed %d, %d Begegnungen je Art" % (secs, seed, N_ENC))
     if md:
         Path(md).write_text(tab + "\n")

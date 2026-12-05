@@ -29,6 +29,10 @@ def check(name, ok, info=""):
     fails += 0 if ok else 1
 
 
+# T313: Gruppenrollen aus - hier wird der Bogen/die Pause des Einzelnen gemessen (Flankierer laufen absichtlich im Kreis und zaehlen nicht als Anlauf;
+# ohne Gruppen bleiben fuer jede Art alle drei Anlaeufe in der Messung). Die Gruppe selbst prueft tools/t313_test.py.
+if hasattr(cs, "PACK_KINDS"):
+    cs.PACK_KINDS = ()
 rows = {r["kind"]: r for r in ai_metrics.run(1)}
 for k, r in rows.items():
     print("METRIC %s: direkt abseits Rand %.1f %%, Geradheit %.3f (max %.3f), Abstand Angriffe %.2f s" % (r["name"], r["direct_in"], r["straight"], r["straight_max"], r["gap"]))
