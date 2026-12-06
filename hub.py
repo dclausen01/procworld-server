@@ -291,16 +291,26 @@ class Seg:
             if c.pos is not None and math.hypot(c.pos["x"] - x, c.pos["z"] - z) <= self.NEAR_R:
                 c.send(msg)
 
-    def drop_loot(self, i, x, z):
-        """T166: Beute der erlegten Kreatur i an (x, z) anlegen (Art -> Beute wie im Client). Gibt die Kennung (Text) fuer die Todesmeldung."""
+    def drop_loot(self, i, x, z, owner=None):
+        """T166: Beute der erlegten Kreatur i an (x, z) anlegen (Art -> Beute wie im Client). Gibt die Kennung (Text) fuer die Todesmeldung.
+        T314: owner = Spieler-id, dem sie gehoert (Beute je Beteiligtem); None = jeder darf (wie vor T314)."""
         c = self.creatures.list[i]
         item, n = LOOT[c.kind()]
         self.loot_seq += 1
         lid = "h%d" % self.loot_seq
         self.loot[lid] = {"item": item, "n": n, "x": float(x), "z": float(z), "i": int(i)}
+        if owner is not None:
+            self.loot[lid]["owner"] = owner
         while len(self.loot) > LOOT_MAX:
             self.loot.pop(next(iter(self.loot)))   # die aelteste verschwindet
         return lid
+
+    def drop_loot_all(self, i, res, out):
+        """T314: je Beteiligtem (mindestens ein gelandeter Treffer) eine eigene Beute; out bekommt loot_for {Spieler-id: Kennung} und, fuer Clients vor
+        T314, loot = die Kennung des Erlegers."""
+        who = res.get("hitters") or [out.get("by_id")]
+        out["loot_for"] = {str(pid): self.drop_loot(i, res["x"], res["z"], owner=pid) for pid in who}
+        out["loot"] = out["loot_for"].get(str(out.get("by_id")), next(iter(out["loot_for"].values())))
 
     def loot_list(self):
         return [dict(e, id=k) for k, e in self.loot.items()]
@@ -1385,7 +1395,7 @@ class Handler(socketserver.StreamRequestHandler):
                 return
             px = c.pos["x"] if c.pos else None
             pz = c.pos["z"] if c.pos else None
-            res = sg.creatures.arrow_hit(msg.get("i"), msg.get("dmg"), px, pz)
+            res = sg.creatures.arrow_hit(msg.get("i"), msg.get("dmg"), px, pz, pid=c.id)
             if not res["ok"]:
                 if res.get("dead"):   # T242: der Schuetze haelt das Tier fuer lebendig - Antwort mit dead, Stand nachschicken, Logzeile
                     sys.stderr.write("%s %s: Treffer von %s auf totes Tier %s abgelehnt (0 Schaden)\n" % (time.strftime("%H:%M:%S"), w.name, c.name, msg.get("i")))
@@ -1395,7 +1405,7 @@ class Handler(socketserver.StreamRequestHandler):
                 return
             out = {"t": "chit", "ok": True, "arrow": True, "i": msg["i"], "hp": res["hp"], "killed": res["killed"], "dodged": bool(res.get("dodged", False)), "by_id": c.id, "x": round(res["x"], 2), "z": round(res["z"], 2)}
             if res["killed"]:
-                out["loot"] = sg.drop_loot(msg["i"], res["x"], res["z"])   # T166
+                sg.drop_loot_all(msg["i"], res, out)   # T166; T314: je Beteiligtem
             sg.send_near(res["x"], res["z"], out)
             if res["killed"]:
                 sg.announce_all(msg["i"])   # T242: auch die Fernen erfahren den Tod (chit geht nur an NEAR_R)
@@ -1410,6 +1420,10 @@ class Handler(socketserver.StreamRequestHandler):
             e = sg.loot.pop(lid, None)
             if e is None:
                 c.send({"t": "loot", "ok": False, "id": lid, "reason": "schon genommen"})
+                return
+            if e.get("owner") is not None and e["owner"] != c.id:   # T314: Beute eines anderen Beteiligten
+                sg.loot[lid] = e
+                c.send({"t": "loot", "ok": False, "id": lid, "reason": "gehoert einem anderen"})
                 return
             if c.pos is None or math.hypot(c.pos["x"] - e["x"], c.pos["z"] - e["z"]) > LOOT_REACH:
                 sg.loot[lid] = e
@@ -1437,7 +1451,7 @@ class Handler(socketserver.StreamRequestHandler):
                 return
             px = c.pos["x"] if c.pos else None
             pz = c.pos["z"] if c.pos else None
-            res = sg.creatures.hit(msg.get("i"), msg.get("dmg"), px, pz)
+            res = sg.creatures.hit(msg.get("i"), msg.get("dmg"), px, pz, pid=c.id)
             if not res["ok"]:
                 if res.get("dead"):   # T242: der Schuetze haelt das Tier fuer lebendig - Antwort mit dead, Stand nachschicken, Logzeile
                     sys.stderr.write("%s %s: Treffer von %s auf totes Tier %s abgelehnt (0 Schaden)\n" % (time.strftime("%H:%M:%S"), w.name, c.name, msg.get("i")))
@@ -1447,7 +1461,7 @@ class Handler(socketserver.StreamRequestHandler):
                 return
             out = {"t": "chit", "ok": True, "i": msg["i"], "hp": res["hp"], "killed": res["killed"], "dodged": bool(res.get("dodged", False)), "by_id": c.id, "x": round(res["x"], 2), "z": round(res["z"], 2)}
             if res["killed"]:
-                out["loot"] = sg.drop_loot(msg["i"], res["x"], res["z"])   # T166
+                sg.drop_loot_all(msg["i"], res, out)   # T166; T314: je Beteiligtem
             sg.send_near(res["x"], res["z"], out)
             if res["killed"]:
                 sg.announce_all(msg["i"])   # T242: auch die Fernen erfahren den Tod (chit geht nur an NEAR_R)
