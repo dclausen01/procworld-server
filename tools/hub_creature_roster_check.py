@@ -194,7 +194,7 @@ try:
     time.sleep(2.0)
     e1 = a.entry(12)
     print("METRIC Wolf (Index 12): vorher hp %s, Antwort %s, nachher %s" % (before.get(12), r, e1[1][6] if e1 else None))
-    check("Pfeil auf den Wolf: HP sinkt genau um 1 beim getroffenen Tier", r is not None and r.get("ok") and abs(r["hp"] - (before.get(12, 0) - 1.0)) < 0.01 and e1 is not None and abs(e1[1][6] - (before.get(12, 0) - 1.0)) < 0.01,
+    check("Pfeil auf den Wolf: HP sinkt genau um 1 beim getroffenen Tier", r is not None and r.get("ok") and abs(r["hp"] - (before.get(12, 0) - 1.0)) < 0.01 and e1 is not None and min(abs(e1[1][6] - (before.get(12, 0) - 1.0) * f) for f in (1.0, 1.5)) < 0.01,   # T314: im Stand danach x1,5 (zwei Spieler in 40 m)
           "%s -> %s" % (before.get(12), e1[1][6] if e1 else None))
     others = {i: a.entry(i) for i in range(27) if i != 12}
     changed = [i for i, v in others.items() if v and abs(v[1][6] - before.get(i, v[1][6])) > 0.01]

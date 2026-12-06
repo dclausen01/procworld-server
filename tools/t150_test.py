@@ -141,7 +141,7 @@ try:
         a.x, a.z = e[1] + 1.0, e[2]
         a.c.send(t="chit", i=0, dmg=1)
         r = a.c.of("chit", timeout=1.5)
-        if r and r["ok"] and not r["dodged"] and r["hp"] < 10:
+        if r and r["ok"] and not r["dodged"] and r["hp"] < e[6]:   # T314: Leben skaliert mit der Spielerzahl - gelandet = weniger als vorher
             lands += 1
         while a.c.of("cdamage", timeout=0.05) is not None:
             pass

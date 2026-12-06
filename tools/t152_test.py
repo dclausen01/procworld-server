@@ -85,7 +85,8 @@ try:
     time.sleep(0.7)   # Benommenheit vorbei
     a.c.send(t="arrow_hit", i=0, dmg=3)
     r3 = a.c.of("chit", timeout=2.0)
-    check("arrow_hit 3 (voll gespannt): 4,5 -> 1,5", r3 is not None and r3["ok"] and abs(r3["hp"] - 1.5) < 1e-9, str(r3))
+    # T314: der erste Pfeil reizt (Begegnung), Ben steht in 40 m -> Leben x1,5 anteilig: 4,5 -> 6,75; der zweite Pfeil: 6,75 -> 3,75 (vorher 4,5 -> 1,5)
+    check("arrow_hit 3 (voll gespannt): 6,75 (4,5 x1,5, T314) -> 3,75", r3 is not None and r3["ok"] and abs(r3["hp"] - 3.75) < 1e-9, str(r3))
     for dmg, why in ((5, "zu viel"), (0.7, "keine halben Punkte"), (0, "null"), (True, "kein Wert")):
         a.c.send(t="arrow_hit", i=0, dmg=dmg)
         r = a.c.of("chit", timeout=2.0)

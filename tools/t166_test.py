@@ -46,7 +46,7 @@ class Player:
                 self.c.send(t="pos", x=self.x, y=5.0, z=self.z, yaw=0.0, pitch=0.0, st="walk", lr=0.0, sh=False, dw=False)
             except OSError:
                 return
-            time.sleep(0.05)
+            time.sleep(0.1)   # 10 Hz wie der Client (T314: mit 20 Hz plus den Schuessen auf den skalierten Riesen reisst die Grenze RATE_PER_S)
 
     def of_type(self, t, since=0.0):
         with self.c.cv:

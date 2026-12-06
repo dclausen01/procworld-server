@@ -180,7 +180,7 @@ try:
     # Nebenbefund: ein verspaetetes creature_init (Wettlauf beim Beitritt) bekommt den vollen Stand statt nichts
     b.c.send(t="creature_init", list=[{"hx": 0.0, "hz": 0.0, "x": 0.0, "z": 0.0, "yaw": 0.0, "grid": "1" * 361}])
     fb = b.c.of("creatures", timeout=2.0, full=True)
-    check("verspaetetes creature_init: Ben bekommt den vollen Hub-Stand (2 Kreaturen), nichts wird ersetzt", fb is not None and len(fb["list"]) == 2 and fb["list"][1][6] <= 40, str(fb and len(fb["list"])))
+    check("verspaetetes creature_init: Ben bekommt den vollen Hub-Stand (2 Kreaturen), nichts wird ersetzt", fb is not None and len(fb["list"]) == 2 and fb["list"][1][6] <= 40 * 1.5, str(fb and len(fb["list"])))   # T314: zwei Spieler in 40 m -> Riese bis 60
 finally:
     hub.terminate()
     hub.wait(10)
