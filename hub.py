@@ -86,6 +86,29 @@ def load_modules(path):
 
 CELL_RE = __import__("re").compile(r"^[a-z0-9_.:|\-]{1,64}$")
 PID_RE = __import__("re").compile(r"^[A-Za-z0-9]{4,16}$")
+# T350: Welten auf dem Hub anlegen (der Client fragt an, der Hub legt an). Name 3-24 Zeichen: Buchstaben, Ziffern, Leerzeichen, - und _
+# (keine Pfadtrenner, kein Punkt); Dubletten ohne Ruecksicht auf Gross-/Kleinschreibung. Zugang der angelegten Welten in PW_DATA/hub_worlds.json
+# (chmod 600, nur Salz + PBKDF2-Hash, nie das Passwort); .env bleibt unberuehrt. Anlegen nur mit dem Anlege-Passwort PW_CREATE_PW aus der .env.
+WORLD_NAME_RE = __import__("re").compile(r"^[A-Za-z0-9\u00c4\u00d6\u00dc\u00e4\u00f6\u00fc\u00df_-][A-Za-z0-9\u00c4\u00d6\u00dc\u00e4\u00f6\u00fc\u00df _-]{1,22}[A-Za-z0-9\u00c4\u00d6\u00dc\u00e4\u00f6\u00fc\u00df_-]$")
+MAX_WORLDS = int(os.environ.get("PW_MAX_WORLDS", "8"))     # Welten je Hub insgesamt (.env + angelegte)
+PW_MIN_LEN = 6
+PBKDF2_N = 120000
+CREATED_FILE = "hub_worlds.json"
+
+
+def world_name_error(name):
+    """T350: "" = gueltiger Weltname, sonst der Grund (Text fuers Menue)."""
+    if not isinstance(name, str):
+        return "Weltname fehlt"
+    if len(name) < 3 or len(name) > 24:
+        return "Weltname muss 3 bis 24 Zeichen haben"
+    if not WORLD_NAME_RE.match(name) or "  " in name:
+        return "Weltname: nur Buchstaben, Ziffern, Leerzeichen, - und _ (nicht am Anfang/Ende ein Leerzeichen)"
+    return ""
+
+
+def pw_hash(pw, salt):
+    return hashlib.pbkdf2_hmac("sha256", pw.encode(), salt, PBKDF2_N).hex()
 FIELD_MAX = 1000.0       # wax / honey
 
 
@@ -436,10 +459,18 @@ class HubWorld:
         self.file_hash = None    # Hash von save.json beim letzten Lesen/Schreiben durch den Hub (T114)
         self.lease_token = secrets.token_hex(16)
         self.has_lease = False
+        self.access = None       # T350: angelegte Welt: {"salt", "hash"} (PBKDF2); None = Passwort aus der .env (base.password)
         self.load_from_disk(initial=True)
         self.clock_ref = time.monotonic()
         self.hour0 = float(self.state.get("hour", 9.0)) if self.state else 9.0
         self.day0 = int(self.state.get("day", 0)) if self.state else 0
+
+    def check_pw(self, given):
+        """T350: Passwort pruefen, Welt aus der .env (Klartext dort) oder auf dem Hub angelegt (Salz + Hash)."""
+        given = str(given)
+        if self.access is not None:
+            return hmac.compare_digest(pw_hash(given, bytes.fromhex(self.access["salt"])), self.access["hash"])
+        return hmac.compare_digest(given.encode(), self.base.password.encode())
 
     # --- Datei und Sperre (T114: eine Wahrheit je Welt) ---
     @staticmethod
@@ -1104,6 +1135,12 @@ class Handler(socketserver.StreamRequestHandler):
                 continue
             t = msg.get("t")
             if c.world is None:
+                if t == "worlds":   # T350: Auswahlliste (nur Namen und Spielerzahl, nie Passwoerter)
+                    c.send(self.hub.world_list())
+                    continue
+                if t == "world_create":   # T350: der Hub legt an; die Verbindung bleibt danach fuer join offen
+                    c.send(self.hub.create_world(msg, self.client_address[0]))
+                    continue
                 if t != "join":
                     c.send({"t": "error", "reason": "Zuerst join senden"})
                     continue
@@ -1140,7 +1177,7 @@ class Handler(socketserver.StreamRequestHandler):
             return self.reject(c, "Unbekannte Welt")
         if w.blocked:
             return self.reject(c, "Hub gestoert: die Sperre der Welt kann nicht geschrieben werden - bitte spaeter erneut versuchen")
-        if not hmac.compare_digest(str(msg.get("passwort", "")).encode(), w.base.password.encode()):
+        if not w.check_pw(msg.get("passwort", "")):
             self.hub.brake_fail(ip, msg, "Passwort falsch")
             return self.reject(c, "Passwort falsch")
         if not name:
@@ -1552,8 +1589,12 @@ class Hub(socketserver.ThreadingTCPServer):
 
     request_queue_size = 128
 
-    def __init__(self, addr, worlds):
+    def __init__(self, addr, worlds, data_root=None, mods=None, create_pw=""):
         self.worlds = worlds
+        self.data_root = Path(data_root) if data_root is not None else stage1.HERE / "data"   # T350
+        self.mods = mods
+        self.create_pw = create_pw
+        self.create_lock = threading.Lock()
         self.conn_lock = threading.Lock()   # T232: Verbindungszaehler, Anmeldefristen, Bremse (eigene Sperre, nie unter der Welt-Sperre warten)
         self.conns = 0
         self.full_n = 0
@@ -1588,6 +1629,80 @@ class Hub(socketserver.ThreadingTCPServer):
         except Exception:
             self.drop_conn(request)
             raise
+
+    # --- T350: Welten auflisten und anlegen ---
+    def world_list(self):
+        ws = self.worlds
+        return {"t": "worlds", "worlds": [{"name": n, "players": len(ws[n].clients)} for n in sorted(ws, key=str.lower)],
+                "max": MAX_WORLDS, "can_create": bool(self.create_pw)}
+
+    def create_world(self, msg, ip):
+        """Legt eine Welt an: Ordner + save.json (Skelett mit Seed und Weltform), Zugang in hub_worlds.json. Jeder Fehlschlag aendert nichts.
+        Antwort {t: world_create, ok, reason, worlds}."""
+        def no(reason):
+            return dict(self.world_list(), t="world_create", ok=False, reason=reason)
+        left = self.brake_left(ip)
+        if left > 0:
+            self.brake_log(ip, msg, "Anlegen gesperrt (noch %d s)" % math.ceil(left))
+            return no("Zu viele Versuche - gesperrt fuer %d s" % math.ceil(left))
+        name = msg.get("welt")
+        err = world_name_error(name)
+        if err:
+            return no(err)
+        if not self.create_pw:
+            return no("Rechte fehlen: auf diesem Hub ist das Anlegen von Welten nicht freigegeben (PW_CREATE_PW in der .env des Hubs)")
+        if not hmac.compare_digest(str(msg.get("anlege_pw", "")).encode(), self.create_pw.encode()):
+            self.brake_fail(ip, {"welt": name, "name": msg.get("name", "")}, "Anlege-Passwort falsch")
+            return no("Rechte fehlen: Anlege-Passwort falsch")
+        pw = msg.get("passwort")
+        if not isinstance(pw, str) or len(pw) < PW_MIN_LEN:
+            return no("Passwort zu kurz (mindestens %d Zeichen)" % PW_MIN_LEN)
+        seed = msg.get("seed")
+        gen = msg.get("gen")
+        if isinstance(seed, bool) or not isinstance(seed, int) or not isinstance(gen, dict) or not gen:
+            return no("Weltform fehlt (seed, gen)")
+        try:
+            json.dumps(gen, allow_nan=False)
+        except (TypeError, ValueError):
+            return no("Weltform ungueltig")
+        with self.create_lock:
+            ws = self.worlds
+            if any(n.lower() == name.lower() for n in ws):
+                return no("Name vergeben: es gibt schon eine Welt '%s'" % next(n for n in ws if n.lower() == name.lower()))
+            root = self.data_root.resolve()
+            if root.is_dir() and any(p.name.lower() == name.lower() for p in root.iterdir()):
+                return no("Name vergeben: auf dem Hub liegt schon ein Ordner '%s'" % name)
+            if len(ws) >= MAX_WORLDS:
+                return no("Hub ist voll: hoechstens %d Welten - bitte eine bestehende Welt nehmen" % MAX_WORLDS)
+            d = (root / name).resolve()
+            if d.parent != root:
+                return no("Weltname ungueltig")
+            salt = secrets.token_bytes(16)
+            entry = {"salt": salt.hex(), "hash": pw_hash(pw, salt), "angelegt": int(time.time()), "von": str(msg.get("name", ""))[:24]}
+            reg = load_created(root)
+            reg[name] = entry
+            try:
+                st = skeleton(seed, gen)
+                d.mkdir(parents=True)
+                stage1.atomic_write(d / "save.json", json.dumps(st, ensure_ascii=False).encode())
+                save_created(root, reg)
+                w = HubWorld(stage1.World(name, "", root), self.mods)
+                w.access = {"salt": entry["salt"], "hash": entry["hash"]}
+                w.ensure_lease()
+            except Exception:
+                shutil.rmtree(d, ignore_errors=True)   # nichts halb Angelegtes stehen lassen
+                reg.pop(name, None)
+                try:
+                    save_created(root, reg)
+                except OSError:
+                    pass
+                sys.stderr.write("%s FEHLER Anlegen %s\n%s" % (time.strftime("%H:%M:%S"), name, traceback.format_exc()))
+                sys.stderr.flush()
+                return no("Anlegen auf dem Hub fehlgeschlagen - bitte spaeter erneut versuchen")
+            self.worlds = dict(ws, **{name: w})   # neues Dict statt Aenderung: Ticker und Beitritte iterieren ohne Sperre
+        sys.stderr.write("%s WELT ANGELEGT %s von %s (Seed %d, %d von %d Welten)\n" % (time.strftime("%H:%M:%S"), name, entry["von"] or "?", seed, len(self.worlds), MAX_WORLDS))
+        sys.stderr.flush()
+        return dict(self.world_list(), t="world_create", ok=True, reason="", welt=name)
 
     def drop_conn(self, request):
         with self.conn_lock:
@@ -1640,6 +1755,25 @@ class Hub(socketserver.ThreadingTCPServer):
             if locked:
                 b["until"], b["fails"] = now + BRAKE_LOCK_S, []
         self.brake_log(ip, msg, what + (" - IP %d s gesperrt" % BRAKE_LOCK_S if locked else ""))
+
+
+def load_created(root):
+    """T350: angelegte Welten {name: {salt, hash, angelegt, von}} aus PW_DATA/hub_worlds.json ({} ohne Datei)."""
+    try:
+        d = json.loads((Path(root) / CREATED_FILE).read_text(encoding="utf-8"))
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_created(root, reg):
+    p = Path(root) / CREATED_FILE
+    tmp = p.with_suffix(".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)   # nur der Hub liest sie
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(reg, f, ensure_ascii=False, indent=1)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, p)
 
 
 def note_lease(w, ok):
@@ -1710,13 +1844,20 @@ def main():
     root = Path(env.get("PW_DATA", stage1.HERE / "data"))
     mods = load_modules(env.get("PW_MODULES", stage1.HERE / "modules.json"))
     worlds = {k[6:]: HubWorld(stage1.World(k[6:], v, root), mods) for k, v in env.items() if k.startswith("WORLD_") and v}
+    for name, acc in load_created(root).items():   # T350: auf dem Hub angelegte Welten (Zugang als Hash, nicht in der .env)
+        if world_name_error(name) or any(n.lower() == name.lower() for n in worlds) or not isinstance(acc, dict) or "salt" not in acc or "hash" not in acc:
+            sys.stderr.write("WARNUNG angelegte Welt '%s' uebersprungen (Name ungueltig, doppelt oder Eintrag kaputt)\n" % str(name)[:40])
+            continue
+        hw = HubWorld(stage1.World(name, "", root), mods)
+        hw.access = {"salt": acc["salt"], "hash": acc["hash"]}
+        worlds[name] = hw
     if not worlds:
         sys.exit("Keine Welt konfiguriert: in .env eine Zeile WORLD_<name>=<passwort> eintragen")
     bind = env.get("PW_BIND") or stage1.tailscale_ip()
     if not bind:
         sys.exit("PW_BIND nicht gesetzt und kein Tailscale gefunden - starte nicht auf 0.0.0.0")
     port = int(env.get("PW_HUB_PORT", "8766"))
-    hub = Hub((bind, port), worlds)
+    hub = Hub((bind, port), worlds, root, mods, env.get("PW_CREATE_PW", ""))
     for w in worlds.values():
         if not w.ensure_lease():
             sys.stderr.write("WARNUNG %s: Stufe-1-Sperre ist belegt - Beitritt erst nach Ablauf moeglich\n" % w.name)
@@ -1731,7 +1872,7 @@ def main():
         hub.serve_forever()
     except KeyboardInterrupt:
         pass
-    for w in worlds.values():
+    for w in hub.worlds.values():   # T350: auch die zur Laufzeit angelegten
         if w.state:
             w.dirty = True      # T134/T188a: beim Beenden Herden, Kreaturen und Beute aller Segmente sichern
         w.save()
