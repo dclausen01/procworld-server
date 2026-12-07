@@ -29,6 +29,8 @@ $EDITOR .env      # mindestens: WORLD_<name>=<passwort>, Beispiel WORLD_hauptwel
 | `PW_HUB_PORT` | Port des Hubs | 8766 |
 | `PW_PORT` | Port des Stufe-1-Servers | 8765 |
 | `PW_DATA` | Datenordner | `data/` neben dem Programm |
+| `PW_CREATE_PW` | Anlege-Passwort: wer es kennt, darf im Spiel neue Welten auf dem Hub anlegen (T350). Leer = Anlegen gesperrt | leer |
+| `PW_MAX_WORLDS` | Höchstzahl Welten je Hub (`.env` + angelegte) | 8 |
 
 Alles lässt sich auch als Umgebungsvariable setzen (`PW_*`, `WORLD_*`); sie gehen der `.env` vor.
 
@@ -64,10 +66,19 @@ Prüfen, dass der Hub läuft: `tools/hub_test.sh` startet einen Wegwerf-Hub und 
 1. **Tailscale-Freigabe:** Die Mitspieler müssen den Server-Rechner im Tailnet erreichen. Entweder lädst du sie in dein Tailnet ein
    (Tailscale-Adminkonsole → Users → Invite) oder du teilst nur diesen Rechner (Adminkonsole → Machines → ⋯ → *Share*, Link an den Mitspieler;
    er nimmt die Freigabe mit seinem Tailscale-Konto an). Prüfen auf dem Rechner des Mitspielers: `tailscale ping <rechnername>`.
-2. **Adresse im Spiel eintragen:** Startmenü → „Mit Welt verbinden": Adresse `<tailscale-ip-oder-rechnername>:8766`, Weltname (der Teil nach `WORLD_`),
-   Passwort, eigener Name; „Gleichzeitig spielen (Hub)" anhaken, **Verbinden**.
+2. **Im Spiel:** Startbildschirm → **Optionen**: Hub-Adresse `<tailscale-ip-oder-rechnername>:8766` und eigener Name. Dann
+   **Welt wählen → Im Hub**: Welt aus der Liste anklicken (Name wie nach `WORLD_` oder wie im Spiel angelegt), Passwort, **Beitreten**.
 3. Weltname und Passwort gibst du außerhalb von Tailscale weiter (Messenger), nicht im Repo.
 4. Verbindung über das Internet mit TLS (Tailscale Funnel) ist ein Sonderfall und hier nicht beschrieben; der Hub spricht ohne Funnel unverschlüsselt über das Tailnet (das Tailnet verschlüsselt selbst).
+
+### Welten im Spiel anlegen (T350)
+
+Mit `PW_CREATE_PW` in der `.env` kann man im Startbildschirm unter **Neue Welt → Im Hub** eine Welt anlegen: Name (3–24 Zeichen,
+Buchstaben, Ziffern, Leerzeichen, `-`, `_`), Passwort für die Mitspieler (mindestens 6 Zeichen) und das Anlege-Passwort. **Der Hub legt an**
+(`data/<welt>/save.json`), der Client schreibt nie Weltdateien. Der Zugang steht in `data/hub_worlds.json` (chmod 600, nur Salz und
+PBKDF2-Hash, nie das Passwort); die `.env` bleibt unberührt. Die Welt steht sofort, ohne Neustart, in der Auswahlliste. Dubletten
+(auch `Testwelt`/`testwelt`), ungültige Namen und die 9. Welt lehnt der Hub mit einer Meldung ab, ohne etwas zu ändern. Eine angelegte
+Welt entfernen: Hub anhalten, Eintrag aus `data/hub_worlds.json` und den Ordner `data/<welt>/` löschen. Prüfung: `tools/hub_world_create_check.py`.
 
 ## 4. Eine Welt auf einen anderen Server umziehen
 
