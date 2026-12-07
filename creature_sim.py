@@ -7,6 +7,7 @@ import os
 import random
 
 import creature_walls
+import island_enemies as ie
 
 REVIER_R = 18.0
 ACTIVE_R = 60.0          # Spieler in diesem Abstand zur Heimat weckt die Kreatur (Sichtweite 22/30 + Revier 18, mit Luft)
@@ -137,6 +138,11 @@ def arc_h01(i, n):
     return ((h >> 8) & 0xFFFF) / 65535.0   # T224: Platzhalter-Ziel, wenn eine gereizte Kreatur keinen Spieler in der Naehe hat (nie in Reichweite)
 
 
+def p_nonzero(c):
+    """T306: der Riese weicht nie aus (ARROW_DODGE 0) - auch nicht im Moor."""
+    return ARROW_DODGE[c.kind()] > 0.0
+
+
 def coop_factor(n):
     """T314: Lebensfaktor fuer n Spieler (1 -> 1,0, 2 -> 1,5, 3 -> 2,0, ab 4 -> 2,5)."""
     return 1.0 + COOP_STEP * (max(1, min(n, COOP_MAX)) - 1)
@@ -153,8 +159,9 @@ def _dist(ax, az, bx, bz):
 
 
 class Creature:
-    def __init__(self, i, d, seed):
+    def __init__(self, i, d, seed, isle="heimat"):
         self.i = i
+        self.isle = isle   # T306: Inseltyp des Segments (Praegung: Leben, Tempo, Spezialisierung)
         self.hx, self.hz = float(d["hx"]), float(d["hz"])
         self.x, self.z = float(d["x"]), float(d["z"])
         self.yaw = float(d.get("yaw", 0.0))
@@ -244,7 +251,7 @@ class Creature:
             base = GI_HP
         else:
             base = HP
-        return round(base * VAR_HP[self.var] * coop_factor(self.coop_n), 1)   # T154: Variante; T314: Koop
+        return round(base * ie.hp_factor(self.isle, VAR_HP[self.var]) * coop_factor(self.coop_n), 1)   # T154: Variante; T306: Insel (gedeckelt); T314: Koop
 
     def entry(self):
         e = [self.i, round(self.x, 2), round(self.z, 2), round(self.yaw, 3), self.state, self.atk, round(self.hp, 2)]
@@ -323,6 +330,7 @@ class Creature:
         return R_REVIER if self.runner else (G_AGGRO_R if self.guard else (W_REVIER if self.wolf else (GI_REVIER if self.giant else REVIER_R)))
 
     def walk(self, ang, dist, lights, goal=None, extra=0.0):
+        dist *= ie.speed_factor(self.isle)   # T306: Tempo des Inseltyps (alle Gangarten)
         if goal is not None:
             ang = self.steer(ang, goal[0], goal[1])
         tx, tz = self.x + math.cos(ang) * dist, self.z + math.sin(ang) * dist
@@ -387,8 +395,9 @@ def in_light(x, z, lights):
 
 
 class CreatureSim:
-    def __init__(self, entries, seed=0):
-        self.list = [Creature(i, d, seed) for i, d in enumerate(entries[:MAX_CREATURES])]
+    def __init__(self, entries, seed=0, isle="heimat"):
+        self.isle = isle   # T306
+        self.list = [Creature(i, d, seed, isle) for i, d in enumerate(entries[:MAX_CREATURES])]
         self.seq = 0
         self.clock = 0.0
         self.packs = {}      # T313: (Spieler-id, Art) -> {atk: Index, next: Uhr, n: Wechsel}
@@ -552,7 +561,10 @@ class CreatureSim:
                 continue
             was = self._seen_before(c, near)   # T312
             # T166: Raeucherwerk wirkt wie Licht, aber nur auf Nachtkreaturen
-            self._step(c, dt, near, night, sight, lights + list(repel) if not (c.runner or c.wolf) else lights, events)
+            sp = ie.spec(c.isle)   # T306: Nord auch tagsueber wach (rechnet wie nachts); Mischwald lauert (Sicht tags 8 m)
+            c_night = night or sp == "frost"
+            c_sight = SIGHT_NIGHT if c_night else (ie.LAUERN_SIGHT_DAY if sp == "lauern" else SIGHT_DAY)
+            self._step(c, dt, near, c_night, c_sight, lights + list(repel) if not (c.runner or c.wolf) else lights, events)
             self._seek_after(c, was, near)   # T312
             out.append(c.entry())
         return out, events
@@ -1187,6 +1199,8 @@ class CreatureSim:
         c = self.list[i]
         if px is None or _dist(px, pz, c.x, c.z) > ARROW_MAX_R:
             return {"ok": False, "reason": "Pfeil: zu weit weg (%.0f m, hoechstens %.0f)" % (_dist(px, pz, c.x, c.z) if px is not None else -1, ARROW_MAX_R)}
+        if ie.spec(c.isle) == "stein":
+            dmg *= ie.STONE_ARROW   # T306: Steinhaut - Pfeile halber Schaden (die Axt voll)
         return self._apply_hit(c, dmg, px, pz, knock=False, arrow=True, pid=pid)
 
     def hit(self, i, dmg, px, pz, pid=None):
@@ -1206,7 +1220,7 @@ class CreatureSim:
     def _dodge_roll(c):
         """T161: Ausweichen aus einem gemischten Beutel von 100 Losen je Kreatur (Anteil = Tabelle): je 100 Pfeile genau die Quote. Mit PW_DODGE != 1
         (Pruefstaende) ein einfacher Wurf mit der skalierten Chance."""
-        p = ARROW_DODGE[c.kind()]
+        p = ARROW_DODGE[c.kind()] + (ie.MIST_DODGE if ie.spec(c.isle) == "nebel" and p_nonzero(c) else 0.0)   # T306: Moor weicht oefter aus
         if DODGE_SCALE != 1.0:
             return c.rng.random() < p * DODGE_SCALE
         if not c.dbag:
@@ -1260,7 +1274,7 @@ class CreatureSim:
             return {"ok": True, "hp": 0, "killed": True, "x": c.x, "z": c.z, "hitters": sorted(c.hitters, key=str)}
         ang = math.atan2(c.z - pz, c.x - px) if _dist(px, pz, c.x, c.z) > 0.01 else c.yaw + math.pi
         if knock and not c.guard and not c.giant:   # Pfeile stossen nicht zurueck; T153: der Riese wankt nicht
-            c.walk(ang, KNOCKBACK, [])
+            c.walk(ang, KNOCKBACK / ie.speed_factor(c.isle), [])   # T306: Rueckstoss unabhaengig vom Inseltempo
         c.hp = round(c.hp, 2)   # T154: Kommazahlen (4,2 - 3) ohne Rundungsrest
         if c.state == "flee" or self._low(c):   # T312: flieht (weiter) - kein Betaeuben, kein Reiz, kein Gegenangriff
             if c.state != "flee":

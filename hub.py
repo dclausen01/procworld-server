@@ -14,6 +14,7 @@ import hashlib
 import os
 import creature_sim
 import creature_walls
+import island_types
 import pony_sim
 import math
 import hmac
@@ -199,6 +200,12 @@ class Seg:
         self.cpu_s = 0.0
         self.load()
 
+    def island(self):
+        """T306: Inseltyp des Segments (aus Welt-Seed und gen, wie im Client) - praegt die Kreaturen, geht nicht uebers Netz."""
+        st = self.w.state or {}
+        i, j = seg_ij(self.key)
+        return island_types.island_type(int(st.get("seed", 0)), i, j, st.get("gen"))
+
     def seed(self):
         """Seed der Simulation (Ausweich-Lose, Ponyschritte): Grund-Seed, je Segment verschoben."""
         base = int(self.w.state.get("seed", 0)) if self.w.state else 0
@@ -240,7 +247,7 @@ class Seg:
         cl = sg.get("creatures")
         if self.creatures is None and isinstance(cl, list) and cl:
             try:
-                self.creatures = creature_sim.CreatureSim(creature_sim.CreatureSim.parse(cl), seed=self.seed())
+                self.creatures = creature_sim.CreatureSim(creature_sim.CreatureSim.parse(cl), seed=self.seed(), isle=self.island())
             except (ValueError, KeyError, TypeError):
                 self.creatures = None
         if not self.loot and isinstance(sg.get("loot"), dict):
@@ -1348,7 +1355,7 @@ class Handler(socketserver.StreamRequestHandler):
                     return
                 # T234: die Liste stammt aus dem Spielstand und ist noch von keinem Client bestaetigt: Geometrie und Arten kennt nur der Client
                 old = sg.creatures
-                sg.creatures = creature_sim.CreatureSim(creature_sim.CreatureSim.carry_over(old.list, entries), seed=sg.seed())
+                sg.creatures = creature_sim.CreatureSim(creature_sim.CreatureSim.carry_over(old.list, entries), seed=sg.seed(), isle=sg.island())
                 sg.creature_last = time.monotonic()
                 sg.roster_live = True
                 sg.broadcast({"t": "creatures", "full": True, "list": sg.creatures.snapshot(), "roster": sg.creatures.roster()})
@@ -1357,7 +1364,7 @@ class Handler(socketserver.StreamRequestHandler):
                     time.strftime("%H:%M:%S"), w.name, len(old.list), len(sg.creatures.list), key, c.name, creature_sim.CreatureSim._carried))
                 sys.stderr.flush()
                 return
-            sg.creatures = creature_sim.CreatureSim(entries, seed=sg.seed())
+            sg.creatures = creature_sim.CreatureSim(entries, seed=sg.seed(), isle=sg.island())
             sg.roster_live = True
             sg.creature_last = time.monotonic()
             sg.broadcast({"t": "creatures", "full": True, "list": sg.creatures.snapshot(), "roster": sg.creatures.roster()})
