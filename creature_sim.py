@@ -22,7 +22,13 @@ REACH_HIT = 2.6 + 1.5    # Spieler-Hieb: REACH des Clients + Schlupf fuer Netzve
 MAX_DMG = 2
 GRID_N = 19              # 19 x 19 Zellen a 2 m: +-19 m um die Heimat
 GRID_CELL = 2.0
-MAX_CREATURES = 64
+MAX_CREATURES = 48       # T358: harte Grenze je Segment (gleich Creatures.SEG_MAX_CREATURES)
+# T358: hoechstens CROWD_MAX Gegner gehen im Umkreis CROWD_R auf denselben Spieler los (Koop: +1 je weiterem Spieler, nie mehr als CROWD_COOP_MAX);
+# die ueberzaehligen halten Abstand, bis ein Platz frei wird.
+CROWD_R = 15.0
+CROWD_MAX = 3
+CROWD_COOP_MAX = 4
+CROWD_BACK = 3.0
 # T150: Steinlaeufer (kind "runner"); gleiche Zahlen wie scripts/creatures.gd
 R_HP = 10
 R_SPEED_DAY, R_SPEED_NIGHT = 1.5, 3.0
@@ -176,6 +182,8 @@ class Creature:
         self.var = v if isinstance(v, int) and not isinstance(v, bool) and 0 <= v <= 3 else 1
         self.grid = grid if isinstance(grid, str) and len(grid) == self.gn * self.gn and set(grid) <= {"0", "1", "2"} else None
         self.site = str(d.get("site", "")) if self.guard else ""
+        self.nacht = bool(d.get("nacht"))   # T358: nur nachts da
+        self.crowd, self.front = False, False   # T358: haelt Abstand / gehoert zu denen, die dran sind
         self.gx, self.gz = float(d.get("gx", self.hx)), float(d.get("gz", self.hz))
         self.flat_t = 0.0
         self.thx = self.thz = 0.0
@@ -228,6 +236,12 @@ class Creature:
         if self.guard:
             d["awake"] = self.state != "dormant"
         return d
+
+    def engaged(self):
+        """T358: gleichzeitig aktiv = greift an oder jagt, ohne zu warten (wie T313: Wartende zaehlen nicht)."""
+        if self.crowd or self.state in ("dead", "hidden", "dormant", "stun"):
+            return False
+        return self.atk != "" or (self.state == "chase" and getattr(self, "role", "") != "wait")
 
     def kind(self):
         return "runner" if self.runner else ("guard" if self.guard else ("wolf" if self.wolf else ("giant" if self.giant else "")))
@@ -512,6 +526,7 @@ class CreatureSim:
         for c in self.list:
             c.walls, c.now = self.walls, self.clock
         out = []
+        shown = []   # T358: Eintraege erst nach der Abstandsregel bilden
         sight = SIGHT_NIGHT if night else SIGHT_DAY
         self.clock += dt
         self._groups_tick(dt, players)
@@ -533,6 +548,14 @@ class CreatureSim:
                         c.state = "idle" if self.groups[c.site]["awake"] else "dormant"
                     c.active = False
                 continue
+            if c.nacht:   # T358: nur nachts da (wie die Woelfe tags verborgen)
+                if not night:
+                    if c.state != "hidden":
+                        c.state, c.atk, c.prov, c.crowd, c.x, c.z = "hidden", "", None, False, c.hx, c.hz
+                        shown.append(c)
+                    continue
+                if c.state == "hidden":
+                    c.state, c.t = "rest", 1.0
             self._coop_scale(c, players)   # T314
             self._regen(c, dt)   # T312: die Heilung laeuft auch ohne Spieler in der Naehe
             near = [p for p in players if _dist(p["x"], p["z"], c.hx, c.hz) <= ACTIVE_R]
@@ -540,24 +563,29 @@ class CreatureSim:
                 c.home_run = False
             c.active = bool(near) or (c.guard and c.state in ("chase", "return", "retreat")) or c.prov is not None or c.home_run   # T151: ein Waechter kehrt auch heim, wenn keiner zusieht (T201: auch im Rueckzug); T224: gereizt oder auf dem Heimweg danach
             if not c.active:
+                c.crowd = False
+                continue
+            if c.crowd and players and not (c.wolf and not night):
+                self._hold_off(c, dt, players, lights)   # T358
+                shown.append(c)
                 continue
             if c.guard:
                 self._guard(c, dt, players, events)
-                out.append(c.entry())
+                shown.append(c)
                 continue
             if c.giant:
                 was = self._seen_before(c, near)   # T312
                 self._giant(c, dt, near, events)
                 self._seek_after(c, was, near)
-                out.append(c.entry())
+                shown.append(c)
                 continue
             if c.wolf and not night:   # T153: tags verborgen, am Platz
                 if c.state != "hidden":
-                    c.state, c.atk, c.scent, c.x, c.z = "hidden", "", -1.0, c.hx, c.hz
-                    out.append(c.entry())
+                    c.state, c.atk, c.scent, c.x, c.z, c.crowd = "hidden", "", -1.0, c.hx, c.hz, False
+                    shown.append(c)
                 continue
             if self._flee_step(c, dt, near, night, lights):   # T312
-                out.append(c.entry())
+                shown.append(c)
                 continue
             was = self._seen_before(c, near)   # T312
             # T166: Raeucherwerk wirkt wie Licht, aber nur auf Nachtkreaturen
@@ -566,8 +594,47 @@ class CreatureSim:
             c_sight = SIGHT_NIGHT if c_night else (ie.LAUERN_SIGHT_DAY if sp == "lauern" else SIGHT_DAY)
             self._step(c, dt, near, c_night, c_sight, lights + list(repel) if not (c.runner or c.wolf) else lights, events)
             self._seek_after(c, was, near)   # T312
-            out.append(c.entry())
+            shown.append(c)
+        self._crowd_limit(players)   # T358
+        out = [c.entry() for c in shown]
         return out, events
+
+    def _hold_off(self, c, dt, players, lights):
+        """T358: ueberzaehlig - kein Angriff, aus dem Umkreis zurueckweichen, Blick zum Spieler. Der Zustand bleibt (er wartet im Rudel mit)."""
+        p = min(players, key=lambda q: _dist(q["x"], q["z"], c.x, c.z))
+        c.atk = ""
+        if _dist(p["x"], p["z"], c.x, c.z) < CROWD_R + 1.0:
+            away = math.atan2(c.z - p["z"], c.x - p["x"])
+            c.walk(away, CROWD_BACK * dt, lights)
+            c.yaw = away + math.pi
+
+    def _crowd_limit(self, players):
+        """T358: im Umkreis CROWD_R JEDES Spielers hoechstens CROWD_MAX Angreifende (egal, wen sie jagen), mit Mitspielern in COOP_R hoechstens
+        CROWD_COOP_MAX. Wer schon dran war (oder getroffen wurde), bleibt dran; freie Plaetze gehen an die naechsten Wartenden."""
+        if not players:
+            return
+        caps = [min(CROWD_COOP_MAX, CROWD_MAX + sum(1 for q in players if q is not p and _dist(q["x"], q["z"], p["x"], p["z"]) <= COOP_R)) for p in players]
+        used = [0] * len(players)
+        def circles(c):
+            return [k for k, p in enumerate(players) if _dist(p["x"], p["z"], c.x, c.z) <= CROWD_R]
+        def closest(c):
+            return min(_dist(p["x"], p["z"], c.x, c.z) for p in players)
+        for c in sorted((c for c in self.list if c.engaged() and circles(c)), key=lambda c: (not c.front, closest(c), c.i)):
+            inside = circles(c)
+            if all(used[k] < caps[k] for k in inside):
+                for k in inside:
+                    used[k] += 1
+                c.front = True
+            else:
+                c.crowd, c.front, c.atk = True, False, ""
+        for c in sorted((c for c in self.list if c.crowd), key=lambda c: (closest(c), c.i)):
+            inside = [k for k, p in enumerate(players) if _dist(p["x"], p["z"], c.x, c.z) <= CROWD_R + 2.0]   # wer am Rand wartet, zaehlt zum Kreis
+            if c.state in ("dead", "hidden") or closest(c) > 2.0 * CROWD_R:
+                c.crowd = False
+            elif all(used[k] < caps[k] for k in inside):
+                c.crowd = False
+                for k in inside:
+                    used[k] += 1
 
     def _packs_tick(self, players):
         """T313: Gruppen je (Spieler, Art) bilden und Rollen vergeben. Mitglieder: jagend, ohne Reiz/Flucht, naechster Spieler ist dieser, <= PACK_R."""
@@ -587,13 +654,19 @@ class CreatureSim:
         for key, (p, cs_) in members.items():
             if len(cs_) < 2:
                 continue
-            cs_.sort(key=lambda c: (_dist(p["x"], p["z"], c.x, c.z), c.i))
+            cs_.sort(key=lambda c: (c.crowd, _dist(p["x"], p["z"], c.x, c.z), c.i))   # T358: Ueberzaehlige hinten
+            free = sum(not c.crowd for c in cs_)
+            if free == 0:
+                for c in cs_:
+                    c.role, c.slot, c.pack = "wait", math.atan2(c.z - p["z"], c.x - p["x"]), key
+                continue
             g = self.packs.get(key) or {"atk": -1, "next": -1.0, "n": 0}
-            idx = [c.i for c in cs_]
-            cap = PACK_ACTIVE + min(COOP_MAX, sum(1 for q in players if _dist(q["x"], q["z"], p["x"], p["z"]) <= COOP_R)) - 1   # T314: +1 je weiterem Spieler
+            idx = [c.i for c in cs_[:free]]
+            cap = min(CROWD_COOP_MAX, PACK_ACTIVE + min(COOP_MAX, sum(1 for q in players if _dist(q["x"], q["z"], p["x"], p["z"]) <= COOP_R)) - 1)   # T314: +1 je weiterem Spieler; T358: nie mehr als 4
+            cap = min(cap, free)
             why = "neu" if g["atk"] < 0 else ("weg" if g["atk"] not in idx[:cap] else ("treffer" if g.get("hit") else "zeit"))
             if why != "zeit" or self.clock >= g["next"] - EPS:
-                new = idx[0] if why in ("neu", "weg") else next(i for i in idx if i != g["atk"])   # der Naechste (nach Zeit/Treffer: der Naechste der anderen)
+                new = idx[0] if why in ("neu", "weg") else next((i for i in idx if i != g["atk"]), idx[0])   # der Naechste (nach Zeit/Treffer: der Naechste der anderen)
                 g["atk"], g["hit"] = new, False
                 g["n"] += 1
                 g["next"] = self.clock + PACK_SWITCH_MIN + (PACK_SWITCH_MAX - PACK_SWITCH_MIN) * arc_h01(new + 1000, g["n"])
@@ -1254,6 +1327,7 @@ class CreatureSim:
             return {"ok": False, "reason": "nicht zu sehen"}   # T153: Wolf bei Tag
         if c.state == "retreat":
             return {"ok": False, "reason": RETREAT_MSG, "deflect": True}   # T201: zieht sich zurueck - kein Ziel
+        c.crowd, c.front = False, True   # T358: wer angegriffen wird, ist dran (er wehrt sich, ein anderer weicht)
         if arrow and c.sees(px, pz) and self._dodge_roll(c) and self._dodge_step(c, px, pz):
             return {"ok": True, "hp": c.hp, "killed": False, "dodged": True, "x": c.x, "z": c.z}   # T161: einem Pfeil ausgewichen
         throw = arrow and c.giant and c.atk != "throw" and TH_MIN < _dist(px, pz, c.x, c.z) <= TH_MAX and self.clock >= c.th_next - EPS
