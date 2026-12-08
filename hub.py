@@ -587,6 +587,8 @@ class HubWorld:
                 if any(p.get("cell") == cell for p in pieces):
                     return refuse("Zelle ist schon belegt")
                 piece = {"uid": 0, "seg": key, "id": mid, "pos": pos, "rot": rot, "cell": cell, "by": by, **extra}   # T213: Segment im Datensatz
+                if float(mod.get("burns", 0) or 0) > 0:   # T353: Lagerfeuer brennt ab jetzt `burns` s (Unix-Zeit, ueberdauert einen Hub-Neustart)
+                    piece["burn_end"] = round(time.time() + float(mod["burns"]), 1)
                 if mod["needs"] == "wall_below" and not wall_below(mods, piece, pieces):
                     return refuse("Statik: %s braucht Waende darunter" % mid)
                 piece["uid"] = bld["next_uid"]
@@ -982,6 +984,20 @@ class HubWorld:
         daylight = t * t * (3 - 2 * t)
         u = min(max((daylight - 0.05) / (0.55 - 0.05), 0.0), 1.0)
         return (1.0 - u * u * (3 - 2 * u)) >= 0.5
+
+    def burn_tick(self):
+        """T353: Lagerfeuer (Feld burn_end) verloeschen zur Zeit: Modul weg, kein Material zurueck. Je geladenes Segment; die Spieler dort bekommen
+        den Abriss mit "burnt" (Asche, keine Erstattung: by_id -1). Wird vom Ticker unter w.lock aufgerufen."""
+        now = time.time()
+        for sg in list(self.segs.values()):
+            pieces = sg.pieces()
+            out = [p for p in pieces if "burn_end" in p and float(p["burn_end"]) <= now]
+            for p in out:
+                pieces.remove(p)
+                sg.broadcast({"t": "module", "ok": True, "op": "remove", "uid": p["uid"], "id": p["id"], "by": "", "by_id": -1, "community": True,
+                              "burnt": True})
+            if out:
+                self.schedule_save()
 
     def creatures_tick(self):
         """Wird vom Ticker (unter w.lock) aufgerufen; 10 Hz. T188a: je Segment, nur wo Spieler sind (sonst ruht es)."""
@@ -1814,6 +1830,7 @@ def ticker(hub):
                                 c.send({"t": "pos", "players": others})
                     w.stat_tick()
                     w.creatures_tick()
+                    w.burn_tick()
                     w.ponies_tick()
                     w.vote_tick()
                     if time.monotonic() - last_time >= TIME_TICK_S and w.clients:
