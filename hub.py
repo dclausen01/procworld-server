@@ -1276,6 +1276,26 @@ class Handler(socketserver.StreamRequestHandler):
                 w.dirty = True       # T134/T188a: Herden, Lebenspunkte der Kreaturen und Beute gehoeren auch ohne Modulaenderung auf die Platte
                 w.save()      # nach dem letzten Austritt sofort auf die Platte
 
+    # --- T384: geteiltes Brot ---
+    MEAL_R = 6.0          # so weit reicht die geteilte Mahlzeit (m)
+    MEAL_EVERY_S = 5.0    # je Spieler hoechstens eine Mahlzeit in dieser Zeit
+
+    def meal(self, c, msg):
+        """Wer Brot isst, macht alle im selben Segment im Umkreis von MEAL_R mit satt. Die Entfernung entscheidet der Hub aus seinen Positionen."""
+        if msg.get("food") != "bread" or c.pos is None:
+            return
+        now = time.monotonic()
+        if now - getattr(c, "meal_t", -1e9) < self.MEAL_EVERY_S:
+            return
+        c.meal_t = now
+        w = c.world
+        with w.lock:
+            for o in list(w.clients.values()):
+                if o is c or o.pos is None or o.seg != c.seg:
+                    continue
+                if math.dist((o.pos["x"], o.pos["y"], o.pos["z"]), (c.pos["x"], c.pos["y"], c.pos["z"])) <= self.MEAL_R:
+                    o.send({"t": "meal", "food": "bread", "id": c.id, "name": c.name})
+
     # --- Nachrichten ---
     def dispatch(self, c, t, msg):
         w = c.world
@@ -1314,6 +1334,8 @@ class Handler(socketserver.StreamRequestHandler):
                 return
             with w.lock:
                 w.broadcast({"t": "chat", "id": c.id, "name": c.name, "text": text, "time": int(time.time())})
+        elif t == "meal":
+            self.meal(c, msg)
         elif t == "world_request":
             w.world_request(c, msg)
         elif t == "world_answer":
