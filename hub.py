@@ -56,6 +56,17 @@ LOOT = {"": ("shadow_tooth", 1), "wolf": ("wolf_pelt", 1), "runner": ("stone_sha
 LOOT_MAX = 20
 ORE_HARVESTS = 3     # T418 Teil B: Ernten je Erzader
 ORE_MAX_IDX = 64      # Hoehlen- und Aderkennung nach oben begrenzt (Muell wird abgewiesen)
+# T419: Nutztiere. Tabelle aus livestock.json (Export des Clients, tools/export_livestock.gd: Client und Hub haben dieselben Zahlen). Der Hub fuehrt Ertrag, Futter
+# und Hunger je gezaehmtem Tier in Spielstunden (game_time); der Client meldet nur Zaehmen, Einsammeln und Fuettern. Regen kennt der Hub nicht: im Koop gilt
+# nur die Jahreszeit (Faktor winter).
+try:
+    LIVESTOCK = json.loads((Path(__file__).resolve().parent / "livestock.json").read_text(encoding="utf-8"))
+except (OSError, ValueError):
+    LIVESTOCK = {"kinds": {}, "futter_tage": 2.0, "hunger_tage": 4.0, "trough_cap": 8, "spieltag_h": 24.0, "follow_m": 12.0}
+LV_MAX = 40            # hoechstens so viele gezaehmte Tiere je Segment
+LV_NEAR = 30.0         # Zaehmen/Einsammeln nur, wenn der Spieler hoechstens so weit vom Tier ist (Netzverzoegerung eingerechnet)
+LV_TROUGH_R = 6.0      # ein Trog versorgt Tiere in dieser Entfernung (waagerecht, vom Revier des Tiers)
+LV_KEY_MAX = 32
 LOOT_REACH = 4.0
 INCENSE_S, INCENSE_R = 60.0, 12.0
 SUN_TILT = 0.35            # wie TimeOfDay im Spiel (T133: Nacht fuer die Kreaturen)
@@ -216,6 +227,8 @@ class Seg:
         self.ponies = None       # T134: PonySim (Herden)
         self.loot = {}           # T166: liegende Beute: id -> {item, n, x, z, i}; hoechstens LOOT_MAX, die aelteste faellt weg
         self.loot_seq = 0
+        self.lv = {}             # T419: gezaehmte Nutztiere: Kennung -> {k, own, x, z, pen, born, last, acc, stock, fed_h, starve_h}
+        self.trough = {}         # T419: Korn je Trog (uid als Text) -> Zahl
         self.ore = {}            # T418 Teil B: Erzadern in Hoehlen: "hoehle:ader" -> Zahl der Ernten (der Hub kennt keine Hoehlen, er zaehlt nur; hoechstens ORE_HARVESTS)
         self.incense = {}        # T166: uid -> (x, z, monotonic): haelt Nachtkreaturen INCENSE_S s in INCENSE_R m fern
         now = time.monotonic()
@@ -276,6 +289,14 @@ class Seg:
                 self.creatures = creature_sim.CreatureSim(creature_sim.CreatureSim.parse(cl), seed=self.seed(), isle=self.island())
             except (ValueError, KeyError, TypeError):
                 self.creatures = None
+        if not self.lv and isinstance(sg.get("lv"), dict):
+            for k, v in sg["lv"].items():
+                if isinstance(v, dict) and v.get("k") in LIVESTOCK["kinds"]:
+                    self.lv[str(k)[:LV_KEY_MAX]] = {"k": v["k"], "own": int(v.get("own", 0)), "x": float(v.get("x", 0.0)), "z": float(v.get("z", 0.0)), "pen": str(v.get("pen", ""))[:32],
+                        "born": float(v.get("born", 0.0)), "last": float(v.get("last", 0.0)), "acc": float(v.get("acc", 0.0)), "stock": int(v.get("stock", 0)),
+                        "fed_h": float(v.get("fed_h", 0.0)), "starve_h": float(v.get("starve_h", 0.0))}
+        if not self.trough and isinstance(sg.get("trough"), dict):
+            self.trough = {str(k): max(0, min(int(v), LIVESTOCK["trough_cap"])) for k, v in sg["trough"].items() if isinstance(v, int) and not isinstance(v, bool)}
         if not self.ore and isinstance(sg.get("ore"), dict):
             self.ore = {str(k): min(int(v), ORE_HARVESTS) for k, v in sg["ore"].items() if isinstance(v, int) and not isinstance(v, bool) and v > 0}
         if not self.loot and isinstance(sg.get("loot"), dict):
@@ -291,6 +312,10 @@ class Seg:
                 self.store()["ponies"] = self.ponies.to_saved()
         if self.creatures is not None:
             self.store()["creatures"] = self.creatures.to_saved()
+        if self.lv or "lv" in self.w.state.get("hub_segments", {}).get(self.key, {}):
+            self.store()["lv"] = {k: dict(v) for k, v in self.lv.items()}
+        if self.trough or "trough" in self.w.state.get("hub_segments", {}).get(self.key, {}):
+            self.store()["trough"] = dict(self.trough)
         if self.ore or "ore" in self.w.state.get("hub_segments", {}).get(self.key, {}):
             self.store()["ore"] = dict(self.ore)
         if self.loot or "loot" in self.w.state.get("hub_segments", {}).get(self.key, {}):
@@ -349,6 +374,77 @@ class Seg:
         out["loot_for"] = {str(pid): self.drop_loot(i, res["x"], res["z"], owner=pid) for pid in who}
         out["loot"] = out["loot_for"].get(str(out.get("by_id")), next(iter(out["loot_for"].values())))
 
+    # --- T419: Nutztiere ---
+    @staticmethod
+    def lv_season(total_h):
+        """Jahreszeit 0 Fruehling .. 3 Winter zur Spielzeit (gleiche Formel wie Seasons.index/season_day: Jahr 12 Tage, Start Mitte Fruehling)."""
+        return int(((total_h / 24.0 + 1.5) % 12.0) // 3.0) % 4
+
+    def lv_now(self):
+        gt = self.w.game_time()
+        return gt["day"] * 24.0 + gt["hour"]
+
+    def lv_trough_for(self, st):
+        """uid (Text) des naechsten Trogs mit Korn in LV_TROUGH_R m vom Revier des Tiers, sonst None."""
+        best, bd = None, 1e9
+        for pc in self.pieces():
+            if pc.get("id") != "trough":
+                continue
+            uid = str(pc.get("uid"))
+            if self.trough.get(uid, 0) <= 0:
+                continue
+            pos = pc.get("pos") or [0, 0, 0]
+            d = math.hypot(float(pos[0]) - st["x"], float(pos[2]) - st["z"])
+            if d <= LV_TROUGH_R and d < bd:
+                best, bd = uid, d
+        return best
+
+    def lv_advance(self, st, now):
+        """Fortschreibung bis `now` (Spielstunden) in 1-Stunden-Schritten, wie Livestock.advance_state im Client: Futter, Hunger, Ertrag."""
+        row = LIVESTOCK["kinds"][st["k"]]
+        day_h = LIVESTOCK["spieltag_h"]
+        t = st["last"]
+        if now < t:
+            st["last"] = now   # Zeit zurueckgestellt: neu aufsetzen
+            return
+        steps = 0
+        while t < now - 1e-5 and steps < 24 * 40:
+            steps += 1
+            step = min(1.0, now - t)
+            if st["fed_h"] <= 0.0:
+                uid = self.lv_trough_for(st)
+                if uid is not None:
+                    self.trough[uid] -= 1
+                    st["fed_h"] = LIVESTOCK["futter_tage"] * day_h
+            if st["fed_h"] > 0.0:
+                st["fed_h"] = max(st["fed_h"] - step, 0.0)
+                st["starve_h"] = 0.0
+            else:
+                st["starve_h"] += step
+            if st["starve_h"] < LIVESTOCK["hunger_tage"] * day_h and st["stock"] < row["max"]:
+                f = row["winter"] if self.lv_season(t + step * 0.5) == 3 else 1.0
+                st["acc"] += row["je_tag"] / day_h * f * step
+                while st["acc"] >= 1.0 - 1e-6 and st["stock"] < row["max"]:
+                    st["stock"] += 1
+                    st["acc"] -= 1.0
+            if st["stock"] >= row["max"]:
+                st["acc"] = 0.0
+            t += step
+        st["last"] = now
+
+    def lv_entry(self, key, st):
+        return {"key": key, "k": st["k"], "own": st["own"], "x": round(st["x"], 2), "z": round(st["z"], 2), "pen": st["pen"], "born": round(st["born"], 4), "last": round(st["last"], 4),
+                "acc": round(st["acc"], 4), "stock": st["stock"], "fed_h": round(st["fed_h"], 4), "starve_h": round(st["starve_h"], 4)}
+
+    def lv_list(self):
+        """Stand aller gezaehmten Tiere dieses Segments (jedes bis jetzt fortgeschrieben)."""
+        if not self.lv:
+            return []
+        now = self.lv_now()
+        for st in self.lv.values():
+            self.lv_advance(st, now)
+        return [self.lv_entry(k, st) for k, st in self.lv.items()]
+
     def ore_list(self):
         """T418: Stand der angebrochenen Adern: [{cave, vein, left}] (unberuehrte fehlen: 3 Ernten uebrig)."""
         out = []
@@ -364,7 +460,7 @@ class Seg:
         """Stand des Segments fuer einen eintretenden Client (seg_state) bzw. im welcome."""
         return {"t": t, "seg": seg_ij(self.key), "modules": self.pieces(), "next_uid": self.builder["next_uid"],
                 "creatures": self.creatures.snapshot() if self.creatures is not None else None, "roster": self.creatures.roster() if self.creatures is not None else None,
-                "ponies": self.ponies.snapshot() if self.ponies is not None else None, "loot": self.loot_list(), "ore": self.ore_list()}
+                "ponies": self.ponies.snapshot() if self.ponies is not None else None, "loot": self.loot_list(), "ore": self.ore_list(), "lv": self.lv_list(), "trough": dict(self.trough)}
 
     def creature_walls(self):
         """T223: feste Module dieses Segments fuer die Kreaturen (aus dem Modulstand; neu gebaut, sobald sich Module, Lage oder Tueren aendern)."""
@@ -1369,6 +1465,14 @@ class Handler(socketserver.StreamRequestHandler):
             self.loot_take(c, msg)
         elif t == "ore_mine":
             self.ore_mine(c, msg)
+        elif t == "lv_tame":
+            self.lv_tame(c, msg)
+        elif t == "lv_collect":
+            self.lv_collect(c, msg)
+        elif t == "lv_feed":
+            self.lv_feed(c, msg)
+        elif t == "lv_sync":
+            self.lv_sync(c, msg)
         elif t == "arrow_hit":
             self.arrow_hit(c, msg)
         elif t in ("pony_init", "pfeed", "pmount", "pdismount", "phit"):
@@ -1556,6 +1660,103 @@ class Handler(socketserver.StreamRequestHandler):
                     o.send({"t": "ore_state", "seg": seg_ij(sg.key), "cave": cave, "vein": vein, "left": left})
             w.dirty = True
             w.vote_log("ERZ %s baut Ader %s an (noch %d)" % (c.name, key, left))
+
+    def lv_near(self, c, x, z):
+        return c.pos is not None and math.hypot(c.pos["x"] - x, c.pos["z"] - z) <= LV_NEAR
+
+    def lv_tame(self, c, msg):
+        """T419: ein Client meldet ein gezaehmtes Tier (im geschlossenen Gehege). Nur einer legt es an; der Hub prueft Art, Kennung, Nahe, Menge."""
+        w = c.world
+        with w.lock:
+            sg = w.seg_of(c)
+            key = msg.get("key")
+            k = msg.get("k")
+            x, z = msg.get("x"), msg.get("z")
+            ok_num = all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and abs(v) < 1e5 for v in (x, z))
+            if not isinstance(key, str) or not (0 < len(key) <= LV_KEY_MAX) or k not in LIVESTOCK["kinds"] or not ok_num:
+                c.send({"t": "lv_tamed", "ok": False, "key": str(key)[:LV_KEY_MAX], "reason": "Ungueltiges Tier"})
+                return
+            if key in sg.lv:
+                c.send({"t": "lv_tamed", "ok": False, "key": key, "reason": "schon gezaehmt"})
+                return
+            if len(sg.lv) >= LV_MAX:
+                c.send({"t": "lv_tamed", "ok": False, "key": key, "reason": "zu viele Tiere in diesem Segment"})
+                return
+            if not self.lv_near(c, float(x), float(z)):
+                c.send({"t": "lv_tamed", "ok": False, "key": key, "reason": "zu weit weg"})
+                return
+            now = sg.lv_now()
+            st = {"k": k, "own": c.id, "x": float(x), "z": float(z), "pen": str(msg.get("pen", ""))[:32], "born": now, "last": now, "acc": 0.0, "stock": 0, "fed_h": 0.0, "starve_h": 0.0}
+            sg.lv[key] = st
+            ent = sg.lv_entry(key, st)
+            c.send({"t": "lv_tamed", "ok": True, "key": key, "st": ent})
+            for o in sg.clients():
+                if o is not c:
+                    o.send({"t": "lv_state", "seg": seg_ij(sg.key), "st": ent})
+            w.dirty = True
+            w.vote_log("TIER %s zaehmt %s (%s)" % (c.name, k, key))
+
+    def lv_collect(self, c, msg):
+        """T419: Ertrag einsammeln. Der Hub schreibt bis jetzt fort und gibt den Bestand genau einmal heraus (zwei Spieler sammeln nicht doppelt)."""
+        w = c.world
+        with w.lock:
+            sg = w.seg_of(c)
+            key = msg.get("key")
+            st = sg.lv.get(key) if isinstance(key, str) else None
+            if st is None:
+                c.send({"t": "lv_collected", "ok": False, "key": str(key)[:LV_KEY_MAX], "n": 0, "reason": "Tier unbekannt"})
+                return
+            if not self.lv_near(c, st["x"], st["z"]):
+                c.send({"t": "lv_collected", "ok": False, "key": key, "n": 0, "reason": "zu weit weg"})
+                return
+            sg.lv_advance(st, sg.lv_now())
+            n = st["stock"]
+            item = LIVESTOCK["kinds"][st["k"]]["item"]
+            st["stock"] = 0
+            ent = sg.lv_entry(key, st)
+            c.send({"t": "lv_collected", "ok": n > 0, "key": key, "n": n, "item": item, "st": ent, "reason": "" if n > 0 else "noch nichts zu holen"})
+            if n > 0:
+                for o in sg.clients():
+                    if o is not c:
+                        o.send({"t": "lv_state", "seg": seg_ij(sg.key), "st": ent})
+                w.dirty = True
+                w.vote_log("TIER %s sammelt %d %s (%s)" % (c.name, n, item, key))
+
+    def lv_feed(self, c, msg):
+        """T419: Korn in einen Trog. Nur ein Trog-Modul dieses Segments; hoechstens trough_cap. Antwort: wie viel wirklich eingefuellt wurde (der Client zieht genau das ab)."""
+        w = c.world
+        with w.lock:
+            sg = w.seg_of(c)
+            uid = msg.get("uid")
+            n = msg.get("n")
+            if not (isinstance(uid, int) and not isinstance(uid, bool)) or not (isinstance(n, int) and not isinstance(n, bool)) or n <= 0 or n > 64:
+                c.send({"t": "lv_trough", "ok": False, "uid": 0, "taken": 0, "korn": 0, "reason": "Ungueltig"})
+                return
+            pc = next((p for p in sg.pieces() if p.get("uid") == uid and p.get("id") == "trough"), None)
+            if pc is None:
+                c.send({"t": "lv_trough", "ok": False, "uid": uid, "taken": 0, "korn": 0, "reason": "Kein Trog"})
+                return
+            pos = pc.get("pos") or [0, 0, 0]
+            if not self.lv_near(c, float(pos[0]), float(pos[2])):
+                c.send({"t": "lv_trough", "ok": False, "uid": uid, "taken": 0, "korn": 0, "reason": "zu weit weg"})
+                return
+            have = sg.trough.get(str(uid), 0)
+            take = max(0, min(n, LIVESTOCK["trough_cap"] - have))
+            sg.trough[str(uid)] = have + take
+            msg_out = {"t": "lv_trough", "ok": take > 0, "uid": uid, "taken": take, "korn": have + take, "reason": "" if take > 0 else "Trog voll"}
+            c.send(msg_out)
+            if take > 0:
+                for o in sg.clients():
+                    if o is not c:
+                        o.send({"t": "lv_trough_state", "seg": seg_ij(sg.key), "uid": uid, "korn": have + take})
+                w.dirty = True
+
+    def lv_sync(self, c, msg):
+        """T419: Stand aller Tiere und Troege des Segments (der Client fragt etwa alle 15 s, solange er im Segment ist)."""
+        w = c.world
+        with w.lock:
+            sg = w.seg_of(c)
+            c.send({"t": "lv_list", "seg": seg_ij(sg.key), "animals": sg.lv_list(), "trough": dict(sg.trough)})
 
     def guard_wake(self, c, msg):
         """T151: ein Client hat das Fundstueck einer Ruine genommen: deren Waechter erwachen (fuer alle). Nur ein Vermerk im Log, keine Antwort."""

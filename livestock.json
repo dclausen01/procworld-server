@@ -1,0 +1,30 @@
+{
+	"follow_m": 12.0,
+	"futter_tage": 2.0,
+	"hunger_tage": 4.0,
+	"kinds": {
+		"goat": {
+			"item": "milk",
+			"je_tag": 1.0,
+			"max": 3,
+			"regen": 0.75,
+			"winter": 0.75
+		},
+		"hen": {
+			"item": "egg",
+			"je_tag": 1.0,
+			"max": 3,
+			"regen": 0.75,
+			"winter": 0.5
+		},
+		"sheep": {
+			"item": "wool",
+			"je_tag": 1.0,
+			"max": 3,
+			"regen": 1.0,
+			"winter": 0.5
+		}
+	},
+	"spieltag_h": 24.0,
+	"trough_cap": 8
+}
