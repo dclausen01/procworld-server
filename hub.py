@@ -54,6 +54,8 @@ CREATURE_TICK_S = 0.1      # T133: Kreaturen mit 10 Hz
 # Raeucherwerk haelt Nachtkreaturen INCENSE_S s in INCENSE_R m fern.
 LOOT = {"": ("shadow_tooth", 1), "wolf": ("wolf_pelt", 1), "runner": ("stone_shard", 2), "guard": ("old_coin", 1), "giant": ("rock_heart", 1)}
 LOOT_MAX = 20
+ORE_HARVESTS = 3     # T418 Teil B: Ernten je Erzader
+ORE_MAX_IDX = 64      # Hoehlen- und Aderkennung nach oben begrenzt (Muell wird abgewiesen)
 LOOT_REACH = 4.0
 INCENSE_S, INCENSE_R = 60.0, 12.0
 SUN_TILT = 0.35            # wie TimeOfDay im Spiel (T133: Nacht fuer die Kreaturen)
@@ -214,6 +216,7 @@ class Seg:
         self.ponies = None       # T134: PonySim (Herden)
         self.loot = {}           # T166: liegende Beute: id -> {item, n, x, z, i}; hoechstens LOOT_MAX, die aelteste faellt weg
         self.loot_seq = 0
+        self.ore = {}            # T418 Teil B: Erzadern in Hoehlen: "hoehle:ader" -> Zahl der Ernten (der Hub kennt keine Hoehlen, er zaehlt nur; hoechstens ORE_HARVESTS)
         self.incense = {}        # T166: uid -> (x, z, monotonic): haelt Nachtkreaturen INCENSE_S s in INCENSE_R m fern
         now = time.monotonic()
         self.pony_last = self.pony_saved = self.creature_last = now
@@ -273,6 +276,8 @@ class Seg:
                 self.creatures = creature_sim.CreatureSim(creature_sim.CreatureSim.parse(cl), seed=self.seed(), isle=self.island())
             except (ValueError, KeyError, TypeError):
                 self.creatures = None
+        if not self.ore and isinstance(sg.get("ore"), dict):
+            self.ore = {str(k): min(int(v), ORE_HARVESTS) for k, v in sg["ore"].items() if isinstance(v, int) and not isinstance(v, bool) and v > 0}
         if not self.loot and isinstance(sg.get("loot"), dict):
             self.loot = {str(k): v for k, v in sg["loot"].items() if isinstance(v, dict)}
             self.loot_seq = int(sg.get("loot_seq", len(self.loot)))
@@ -286,6 +291,8 @@ class Seg:
                 self.store()["ponies"] = self.ponies.to_saved()
         if self.creatures is not None:
             self.store()["creatures"] = self.creatures.to_saved()
+        if self.ore or "ore" in self.w.state.get("hub_segments", {}).get(self.key, {}):
+            self.store()["ore"] = dict(self.ore)
         if self.loot or "loot" in self.w.state.get("hub_segments", {}).get(self.key, {}):
             self.store()["loot"] = dict(self.loot)
             self.store()["loot_seq"] = self.loot_seq
@@ -342,6 +349,14 @@ class Seg:
         out["loot_for"] = {str(pid): self.drop_loot(i, res["x"], res["z"], owner=pid) for pid in who}
         out["loot"] = out["loot_for"].get(str(out.get("by_id")), next(iter(out["loot_for"].values())))
 
+    def ore_list(self):
+        """T418: Stand der angebrochenen Adern: [{cave, vein, left}] (unberuehrte fehlen: 3 Ernten uebrig)."""
+        out = []
+        for k, n in self.ore.items():
+            cave, vein = k.split(":")
+            out.append({"cave": int(cave), "vein": int(vein), "left": ORE_HARVESTS - n})
+        return out
+
     def loot_list(self):
         return [dict(e, id=k) for k, e in self.loot.items()]
 
@@ -349,7 +364,7 @@ class Seg:
         """Stand des Segments fuer einen eintretenden Client (seg_state) bzw. im welcome."""
         return {"t": t, "seg": seg_ij(self.key), "modules": self.pieces(), "next_uid": self.builder["next_uid"],
                 "creatures": self.creatures.snapshot() if self.creatures is not None else None, "roster": self.creatures.roster() if self.creatures is not None else None,
-                "ponies": self.ponies.snapshot() if self.ponies is not None else None, "loot": self.loot_list()}
+                "ponies": self.ponies.snapshot() if self.ponies is not None else None, "loot": self.loot_list(), "ore": self.ore_list()}
 
     def creature_walls(self):
         """T223: feste Module dieses Segments fuer die Kreaturen (aus dem Modulstand; neu gebaut, sobald sich Module, Lage oder Tueren aendern)."""
@@ -1352,6 +1367,8 @@ class Handler(socketserver.StreamRequestHandler):
             self.arrow(c, msg)
         elif t == "loot_take":
             self.loot_take(c, msg)
+        elif t == "ore_mine":
+            self.ore_mine(c, msg)
         elif t == "arrow_hit":
             self.arrow_hit(c, msg)
         elif t in ("pony_init", "pfeed", "pmount", "pdismount", "phit"):
@@ -1515,6 +1532,30 @@ class Handler(socketserver.StreamRequestHandler):
             sg.send_near(e["x"], e["z"], {"t": "loot_gone", "id": lid, "by_id": c.id})
             w.dirty = True
             w.vote_log("BEUTE %s nimmt %s x%d" % (c.name, e["item"], e["n"]))
+
+    def ore_mine(self, c, msg):
+        """T418 Teil B: eine Ernte an einer Erzader. Der Hub bucht sie genau einmal gegen das Limit (ORE_HARVESTS je Ader): Antwort an den Erntenden (ok + Rest oder erschoepft),
+        der Rest des Segments erfaehrt den neuen Stand (ore_state). Gezaehlt wird je (Hoehle, Ader); welches Erz es ist, weiss der Client aus dem Seed."""
+        w = c.world
+        cave, vein = msg.get("cave"), msg.get("vein")
+        if not all(isinstance(v, int) and not isinstance(v, bool) and 0 <= v < ORE_MAX_IDX for v in (cave, vein)):
+            c.send({"t": "ore", "ok": False, "cave": 0, "vein": 0, "left": 0, "reason": "Ungueltige Ader"})
+            return
+        with w.lock:
+            sg = w.seg_of(c)
+            key = "%d:%d" % (cave, vein)
+            n = sg.ore.get(key, 0)
+            if n >= ORE_HARVESTS:
+                c.send({"t": "ore", "ok": False, "seg": seg_ij(sg.key), "cave": cave, "vein": vein, "left": 0, "reason": "erschoepft"})
+                return
+            sg.ore[key] = n + 1
+            left = ORE_HARVESTS - n - 1
+            c.send({"t": "ore", "ok": True, "seg": seg_ij(sg.key), "cave": cave, "vein": vein, "left": left})
+            for o in sg.clients():
+                if o is not c:
+                    o.send({"t": "ore_state", "seg": seg_ij(sg.key), "cave": cave, "vein": vein, "left": left})
+            w.dirty = True
+            w.vote_log("ERZ %s baut Ader %s an (noch %d)" % (c.name, key, left))
 
     def guard_wake(self, c, msg):
         """T151: ein Client hat das Fundstueck einer Ruine genommen: deren Waechter erwachen (fuer alle). Nur ein Vermerk im Log, keine Antwort."""
