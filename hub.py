@@ -46,6 +46,10 @@ BRAKE_LOCK_S = float(os.environ.get("PW_BRAKE_LOCK_S", "60"))       # ... sperre
 SAVE_MAX = int(os.environ.get("PW_SAVE_MAX", str(8 * 1024 * 1024)))  # save.json hoechstens so gross (Bytes); Pruefstand setzt weniger
 RATE_PER_S = 20      # T123: Nachrichten je Client und Sekunde (Dauer) ...
 RATE_BURST = 50      # ... und kurze Spitze
+ABUSE_PER_S = 60      # T443: getrennt wird erst, wenn der Schnitt ueber ABUSE_WINDOW_S diese Zahl je Sekunde uebersteigt (anhaltender Missbrauch)
+ABUSE_WINDOW_S = 10
+THROTTLE_LOG_S = 30.0  # T443: Drosselung hoechstens alle 30 s je Client ins Log (mit den Nachrichtenarten)
+MSG_T = __import__("re").compile(rb'"t"\s*:\s*"([A-Za-z0-9_]{1,24})"')
 STAT_S = float(os.environ.get("PW_STAT_S", "10"))   # T135: Abstand der STAT-Zeilen im Log
 PONY_SAVE_S = 30.0         # T134: Herden hoechstens alle 30 s in den Hub-Stand schreiben
 SIM_SPEED = float(os.environ.get("PW_SIM_SPEED", "1.0"))   # Pruefstand: Ponyzeit schneller laufen lassen (nur fuer Tests)
@@ -1367,21 +1371,54 @@ class Handler(socketserver.StreamRequestHandler):
             c.alive = False
 
     def loop(self, c):
+        # T123/T443: Token-Eimer je Client (RATE_PER_S Nachrichten/s, Spitze RATE_BURST). Ist er leer, wird GEDROSSELT statt getrennt: Positionen werden verworfen (die
+        # naechste kommt in 100 ms), alle anderen Nachrichten warten kurz auf einen Token (der Thread liest dann langsamer = Rueckstau beim Sender, der Hub rechnet nicht mehr).
+        # Getrennt wird erst bei anhaltendem Missbrauch (mehr als ABUSE_PER_S im Schnitt ueber ABUSE_WINDOW_S) - mit Meldung und den Nachrichtenarten im Log.
         tokens = float(RATE_BURST)
         last = time.monotonic()
+        counts = {}                 # Nachrichtenart -> Anzahl in der laufenden Sekunde (T443: Nachweis, WAS den Eimer leert)
+        recent = []                 # je abgeschlossene Sekunde: (Ende, Gesamtzahl, counts)
+        sec_start = last
+        sec_total = 0
+        throttle_logged = 0.0
         while c.alive:
             line = self.rfile.readline(MAX_LINE + 1)
             if not line:
                 return
-            # T123: Token-Eimer je Client (RATE_PER_S Nachrichten/s, Spitze RATE_BURST). Ueberschreitung trennt den SENDER, nicht die Empfaenger.
             now = time.monotonic()
+            m = MSG_T.search(line[:80])
+            kind = m.group(1).decode("ascii", "replace") if m else "?"
+            if now - sec_start >= 1.0:
+                recent.append((now, sec_total, counts))
+                recent = [r for r in recent if now - r[0] <= ABUSE_WINDOW_S + 0.5]   # nur die letzten ~10 s zaehlen (Pausen verduennen: eine kurze Spitze trennt nie)
+                counts, sec_total, sec_start = {}, 0, now
+                if sum(r[1] for r in recent) > ABUSE_PER_S * ABUSE_WINDOW_S:
+                    agg = {}
+                    for _t, _n, cn in recent:
+                        for k2, v2 in cn.items():
+                            agg[k2] = agg.get(k2, 0) + v2
+                    top = ", ".join("%s %d" % (k2, v2) for k2, v2 in sorted(agg.items(), key=lambda kv: -kv[1])[:6])
+                    sys.stderr.write("%s %s: %s zu schnell (im Schnitt > %d Nachrichten/s ueber %d s), getrennt - Arten: %s\n" % (time.strftime("%H:%M:%S"), c.world.name if c.world else "-", c.name or "?", ABUSE_PER_S, ABUSE_WINDOW_S, top))
+                    sys.stderr.flush()
+                    self.reject(c, "Zu viele Nachrichten (anhaltend ueber %d/s, vor allem %s) - getrennt. Verbinde neu." % (ABUSE_PER_S, top.split(",")[0].split(" ")[0]))
+                    return
+            counts[kind] = counts.get(kind, 0) + 1
+            sec_total += 1
             tokens = min(float(RATE_BURST), tokens + (now - last) * RATE_PER_S)
             last = now
             if tokens < 1.0:
-                sys.stderr.write("%s %s: %s zu schnell (> %d Nachrichten/s), getrennt\n" % (time.strftime("%H:%M:%S"), c.world.name if c.world else "-", c.name or "?", RATE_PER_S))
-                self.reject(c, "Zu viele Nachrichten (Grenze %d/s, Spitze %d) - getrennt" % (RATE_PER_S, RATE_BURST))
-                return
-            tokens -= 1.0
+                if now - throttle_logged > THROTTLE_LOG_S:
+                    throttle_logged = now
+                    sys.stderr.write("%s %s: %s gedrosselt (Eimer leer) - Arten dieser Sekunde: %s\n" % (time.strftime("%H:%M:%S"), c.world.name if c.world else "-", c.name or "?",
+                                     ", ".join("%s %d" % kv for kv in sorted(counts.items(), key=lambda kv: -kv[1])[:6])))
+                    sys.stderr.flush()
+                if kind == "pos":
+                    continue          # Position verwerfen: die naechste ersetzt sie
+                time.sleep(max((1.0 - tokens) / RATE_PER_S, 0.0))   # alles andere kurz puffern (Rueckstau auf der Leitung)
+                now = time.monotonic()
+                tokens = min(float(RATE_BURST), tokens + (now - last) * RATE_PER_S)
+                last = now
+            tokens = max(tokens - 1.0, 0.0)
             if c.world is not None:
                 c.world.n_in += 1
             if len(line) > MAX_LINE:
