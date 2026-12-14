@@ -63,6 +63,12 @@ try:
     LIVESTOCK = json.loads((Path(__file__).resolve().parent / "livestock.json").read_text(encoding="utf-8"))
 except (OSError, ValueError):
     LIVESTOCK = {"kinds": {}, "futter_tage": 2.0, "hunger_tage": 4.0, "trough_cap": 8, "spieltag_h": 24.0, "follow_m": 12.0}
+# T420: Handel zwischen Spielern. Waren aus trade.json (Export des Clients, tools/export_trade.gd): nur Inventarware, nie Werkzeug/Kleidung/Fundstuecke.
+try:
+    TRADE = json.loads((Path(__file__).resolve().parent / "trade.json").read_text(encoding="utf-8"))
+except (OSError, ValueError):
+    TRADE = {"items": [], "reach_m": 4.0, "ask_s": 15.0, "max_n": 999}
+TRADE_ITEMS = frozenset(TRADE["items"])
 LV_MAX = 40            # hoechstens so viele gezaehmte Tiere je Segment
 LV_NEAR = 30.0         # Zaehmen/Einsammeln nur, wenn der Spieler hoechstens so weit vom Tier ist (Netzverzoegerung eingerechnet)
 LV_TROUGH_R = 6.0      # ein Trog versorgt Tiere in dieser Entfernung (waagerecht, vom Revier des Tiers)
@@ -563,6 +569,8 @@ class HubWorld:
         self.stat_t = time.monotonic()
         self.group_segment = [0, 0]   # T174 Etappe 3: Segment der Gruppe (nur zur Anzeige im Log)
         self.segs = {}           # T188a: key "i_j" -> Seg (angelegt beim ersten Betreten oder aus dem Stand)
+        self.trades = set()      # T420: id() der offenen Handelssitzungen
+        self.trade_list = {}
         self.vote = None         # T146: offene Weltregie-Abstimmung (hoechstens eine je Welt)
         self.pending = []        # T118: seit dem letzten Schreiben bestaetigte Modul-Operationen (fuer das erneute Anwenden nach einem Konflikt)
         self.save_failures = 0
@@ -922,6 +930,131 @@ class HubWorld:
             self.vote_log("abgelehnt: %s (%s)" % (v["req"]["text"], reason))
         self.broadcast({"t": "world_result", "vid": v["vid"], "ok": ok, "reason": reason, "text": v["req"]["text"], "by": v["by"].name})
 
+    # --- T420: Handel. Das Inventar bleibt lokal (Entscheidung "Inventar lokal"): der Hub ist Makler. Jede Seite legt ihr Angebot beim Bestaetigen in ein Pfand (Client-Seite,
+    # aus dem Inventar genommen); erst wenn BEIDE auf demselben Angebotsstand (rev) bestaetigt haben, bucht der Hub um (trade_done an beide, in einem Schritt). Jeder Abbruch
+    # (Esc, Entfernung > 4 m, Verbindung weg, Zeit) beendet die Sitzung ohne trade_done: beide Seiten geben ihr Pfand zurueck. ---
+    def trade_of(self, c):
+        return getattr(c, "trade", None)
+
+    def trade_end(self, tr, reason, done=False):
+        for p in (tr["a"], tr["b"]):
+            if getattr(p, "trade", None) is tr:
+                p.trade = None
+            p.send({"t": "trade_end", "ok": bool(done), "reason": reason})
+        self.trades.discard(id(tr))
+
+    def trade_state_msg(self, tr):
+        return {"t": "trade_state", "rev": tr["rev"], "offers": {str(i): ({"item": o[0], "n": o[1]} if o else None) for i, o in tr["offer"].items()}, "ok": sorted(tr["ok"])}
+
+    def trade_push(self, tr):
+        m = self.trade_state_msg(tr)
+        tr["a"].send(m)
+        tr["b"].send(m)
+
+    def trade_req(self, c, msg):
+        with self.lock:
+            to = msg.get("to")
+            o = self.clients.get(to) if isinstance(to, int) and not isinstance(to, bool) else None
+            def no(reason):
+                c.send({"t": "trade_end", "ok": False, "reason": reason})
+            if o is None or o is c:
+                return no("Spieler nicht gefunden")
+            if self.trade_of(c) is not None or self.trade_of(o) is not None:
+                return no("Beschaeftigt - bereits im Handel")
+            if c.pos is None or o.pos is None or o.seg != c.seg or math.dist((c.pos["x"], c.pos["y"], c.pos["z"]), (o.pos["x"], o.pos["y"], o.pos["z"])) > TRADE["reach_m"]:
+                return no("Zu weit weg (hoechstens %d m)" % TRADE["reach_m"])
+            tr = {"a": c, "b": o, "state": "ask", "deadline": time.monotonic() + TRADE["ask_s"], "rev": 0, "offer": {c.id: None, o.id: None}, "ok": set()}
+            c.trade = tr
+            o.trade = tr
+            self.trades.add(id(tr))
+            self.trade_list[id(tr)] = tr
+            o.send({"t": "trade_ask", "from": c.id, "name": c.name, "secs": TRADE["ask_s"]})
+            c.send({"t": "trade_wait", "to": o.id, "name": o.name, "secs": TRADE["ask_s"]})
+
+    def trade_answer(self, c, msg):
+        with self.lock:
+            tr = self.trade_of(c)
+            if tr is None or tr["state"] != "ask" or tr["b"] is not c:
+                return
+            if not msg.get("yes"):
+                return self.trade_end(tr, "%s lehnt ab" % c.name)
+            tr["state"] = "open"
+            for p, q in ((tr["a"], tr["b"]), (tr["b"], tr["a"])):
+                p.send({"t": "trade_open", "with": q.id, "name": q.name})
+            self.trade_push(tr)
+
+    def trade_offer(self, c, msg):
+        with self.lock:
+            tr = self.trade_of(c)
+            if tr is None or tr["state"] != "open":
+                return
+            item, n = msg.get("item"), msg.get("n")
+            if n == 0 and item in (None, ""):
+                tr["offer"][c.id] = None
+            elif (isinstance(item, str) and item in TRADE_ITEMS and isinstance(n, int) and not isinstance(n, bool) and 1 <= n <= TRADE["max_n"]):
+                tr["offer"][c.id] = (item, n)
+            else:
+                c.send({"t": "trade_nak", "reason": "Das laesst sich nicht tauschen"})   # Werkzeug, Kleidung, Fundstuecke, Muell
+                return
+            tr["rev"] += 1
+            tr["ok"].clear()
+            self.trade_push(tr)
+
+    def trade_confirm(self, c, msg):
+        """Bestaetigung auf dem Angebotsstand rev; `can`: der Client hat sein Pfand genommen und hat Platz fuer die Gegenware."""
+        with self.lock:
+            tr = self.trade_of(c)
+            if tr is None or tr["state"] != "open":
+                return
+            mine = tr["offer"][c.id]
+            other = tr["offer"][(tr["b"] if tr["a"] is c else tr["a"]).id]
+            if msg.get("rev") != tr["rev"] or not msg.get("can") or mine is None or other is None or msg.get("item") != mine[0] or msg.get("n") != mine[1]:
+                c.send({"t": "trade_nak", "reason": "Tausch abgebrochen: Bestand stimmt nicht" if not msg.get("can") else "Angebot hat sich geaendert"})
+                self.trade_push(tr)   # der Client sieht den neuen Stand und gibt sein Pfand zurueck
+                return
+            tr["ok"].add(c.id)
+            if len(tr["ok"]) < 2:
+                self.trade_push(tr)
+                return
+            a, b = tr["a"], tr["b"]
+            oa, ob = tr["offer"][a.id], tr["offer"][b.id]
+            a.send({"t": "trade_done", "give": {"item": oa[0], "n": oa[1]}, "get": {"item": ob[0], "n": ob[1]}, "with": b.name})
+            b.send({"t": "trade_done", "give": {"item": ob[0], "n": ob[1]}, "get": {"item": oa[0], "n": oa[1]}, "with": a.name})
+            self.trade_end(tr, "Getauscht", done=True)
+            self.vote_log("HANDEL %s %dx %s <-> %s %dx %s" % (a.name, oa[1], oa[0], b.name, ob[1], ob[0]))
+
+    def trade_cancel(self, c, msg=None):
+        with self.lock:
+            tr = self.trade_of(c)
+            if tr is not None:
+                self.trade_end(tr, "%s hat abgebrochen" % c.name)
+
+    def trade_drop(self, c):
+        tr = self.trade_of(c)
+        if tr is not None:
+            other = tr["b"] if tr["a"] is c else tr["a"]
+            c.trade = None
+            if getattr(other, "trade", None) is tr:
+                other.trade = None
+                other.send({"t": "trade_end", "ok": False, "reason": "%s hat die Verbindung verloren" % c.name})
+            self.trades.discard(id(tr))
+            self.trade_list.pop(id(tr), None)
+
+    def trade_tick(self):
+        now = time.monotonic()
+        for k in list(self.trade_list):
+            tr = self.trade_list.get(k)
+            if tr is None or id(tr) not in self.trades:
+                self.trade_list.pop(k, None)
+                continue
+            a, b = tr["a"], tr["b"]
+            if tr["state"] == "ask" and now >= tr["deadline"]:
+                self.trade_end(tr, "keine Antwort von %s" % b.name)
+            elif a.pos is None or b.pos is None or a.seg != b.seg or math.dist((a.pos["x"], a.pos["y"], a.pos["z"]), (b.pos["x"], b.pos["y"], b.pos["z"])) > TRADE["reach_m"]:
+                self.trade_end(tr, "Zu weit auseinander (mehr als %d m)" % TRADE["reach_m"])
+            if id(tr) not in self.trades:
+                self.trade_list.pop(k, None)
+
     def vote_tick(self):
         v = self.vote
         if v is None:
@@ -1166,6 +1299,7 @@ class Client:
         self.name = ""        # Anzeigename (im Chat, am Schild); bei Dopplung "Name (2)"
         self.by = ""          # stabile Erbauer-Kennung name#kurzid (T117)
         self.color = ""
+        self.trade = None            # T420: laufende Handelssitzung
         self.pos = None              # letzte Position (dict), lokal im Segment `seg`
         self.seg = HOME              # T188a: Segment, in dem der Spieler gerade ist
         self.pos_sent = True
@@ -1372,6 +1506,7 @@ class Handler(socketserver.StreamRequestHandler):
             if w.clients.pop(c.id, None) is None:
                 return
             w.vote_drop(c)
+            w.trade_drop(c)
             sg = w.segs.get(c.seg)
             if sg is not None and sg.ponies is not None:   # T134: ein Reiter, der geht, gibt das Pony frei (es bleibt stehen)
                 freed = sg.ponies.release_rider(c.id)
@@ -1465,6 +1600,16 @@ class Handler(socketserver.StreamRequestHandler):
             self.loot_take(c, msg)
         elif t == "ore_mine":
             self.ore_mine(c, msg)
+        elif t == "trade_req":
+            w.trade_req(c, msg)
+        elif t == "trade_answer":
+            w.trade_answer(c, msg)
+        elif t == "trade_offer":
+            w.trade_offer(c, msg)
+        elif t == "trade_confirm":
+            w.trade_confirm(c, msg)
+        elif t == "trade_cancel":
+            w.trade_cancel(c, msg)
         elif t == "lv_tame":
             self.lv_tame(c, msg)
         elif t == "lv_collect":
@@ -2097,6 +2242,7 @@ def ticker(hub):
                     w.burn_tick()
                     w.ponies_tick()
                     w.vote_tick()
+                    w.trade_tick()
                     if time.monotonic() - last_time >= TIME_TICK_S and w.clients:
                         w.broadcast({"t": "time", **w.game_time()})
             if time.monotonic() - last_time >= TIME_TICK_S:
