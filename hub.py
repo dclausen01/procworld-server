@@ -582,6 +582,7 @@ class HubWorld:
         self.file_hash = None    # Hash von save.json beim letzten Lesen/Schreiben durch den Hub (T114)
         self.lease_token = secrets.token_hex(16)
         self.has_lease = False
+        self.deleted = False     # T404: Welt wurde auf dem Hub geloescht - kein Speichern, keine Sperre, kein Beitritt mehr
         self.access = None       # T350: angelegte Welt: {"salt", "hash"} (PBKDF2); None = Passwort aus der .env (base.password)
         self.load_from_disk(initial=True)
         self.clock_ref = time.monotonic()
@@ -631,6 +632,8 @@ class HubWorld:
     def ensure_lease(self):
         """Haelt die Stufe-1-Sperre. Die EIGENE Sperre erkennt der Hub am Token (T119), nicht am Namen: ein zweiter Hub auf denselben Daten
         oder ein Stufe-1-Spieler mit dem Namen "Hub" nimmt sie nicht weg und bekommt sie nicht. Fremde, aktive Sperre bleibt unberuehrt."""
+        if self.deleted:
+            return False
         with self.base.xlock():
             cur = self.base._read_lease()
             if cur and cur.get("token") != self.lease_token:
@@ -1145,7 +1148,7 @@ class HubWorld:
     def save(self):
         with self.lock:
             self.save_timer = None
-            if not self.state or not self.dirty:
+            if self.deleted or not self.state or not self.dirty:
                 return
             try:
                 self._save_locked()
@@ -1439,6 +1442,9 @@ class Handler(socketserver.StreamRequestHandler):
                 if t == "world_create":   # T350: der Hub legt an; die Verbindung bleibt danach fuer join offen
                     c.send(self.hub.create_world(msg, self.client_address[0]))
                     continue
+                if t == "world_delete":   # T404: Loeschen nur mit dem Anlege-Passwort, nie mit dem Welt-Passwort
+                    c.send(self.hub.delete_world(msg, self.client_address[0]))
+                    continue
                 if t != "join":
                     c.send({"t": "error", "reason": "Zuerst join senden"})
                     continue
@@ -1471,6 +1477,8 @@ class Handler(socketserver.StreamRequestHandler):
         if isinstance(proto, bool) or not isinstance(proto, int) or proto != PROTOCOL:
             return self.reject(c, "Protokollversion passt nicht (Hub %d)" % PROTOCOL)
         if w is None:
+            if str(msg.get("welt", "")).lower() in self.hub.deleted_names:   # T404: klare Meldung statt Unbekannte Welt (und keine Bremse: kein Raten)
+                return self.reject(c, "Diese Welt gibt es nicht mehr")
             self.hub.brake_fail(ip, msg, "unbekannte Welt")
             return self.reject(c, "Unbekannte Welt")
         if w.blocked:
@@ -1481,6 +1489,8 @@ class Handler(socketserver.StreamRequestHandler):
         if not name:
             return self.reject(c, "Name fehlt")
         with w.lock:
+            if w.deleted:   # T404: zwischen Nachschlagen und Sperre geloescht
+                return self.reject(c, "Diese Welt gibt es nicht mehr")
             lease = w.base._read_lease()
             if lease and lease.get("token") != w.lease_token and not w.clients:
                 rest = max(1, int(lease["expires"] - time.time()))
@@ -2057,6 +2067,7 @@ class Hub(socketserver.ThreadingTCPServer):
         self.mods = mods
         self.create_pw = create_pw
         self.create_lock = threading.Lock()
+        self.deleted_names = set()   # T404: seit dem Start geloeschte Weltnamen (klein geschrieben), fuer die Meldung beim Beitritt
         self.conn_lock = threading.Lock()   # T232: Verbindungszaehler, Anmeldefristen, Bremse (eigene Sperre, nie unter der Welt-Sperre warten)
         self.conns = 0
         self.full_n = 0
@@ -2165,6 +2176,63 @@ class Hub(socketserver.ThreadingTCPServer):
         sys.stderr.write("%s WELT ANGELEGT %s von %s (Seed %d, %d von %d Welten)\n" % (time.strftime("%H:%M:%S"), name, entry["von"] or "?", seed, len(self.worlds), MAX_WORLDS))
         sys.stderr.flush()
         return dict(self.world_list(), t="world_create", ok=True, reason="", welt=name)
+
+    def delete_world(self, msg, ip):
+        """T404: Loescht eine auf dem Hub ANGELEGTE Welt (Eintrag in hub_worlds.json und Datenordner). Verlangt das Anlege-Passwort (PW_CREATE_PW),
+        nicht das Welt-Passwort. Nie: Welt mit Mitspielern, letzte Welt, Welt aus der .env. Jeder Fehlschlag aendert nichts.
+        Antwort {t: world_delete, ok, reason, worlds, welt}."""
+        def no(reason):
+            return dict(self.world_list(), t="world_delete", ok=False, reason=reason)
+        left = self.brake_left(ip)
+        if left > 0:
+            self.brake_log(ip, msg, "Loeschen gesperrt (noch %d s)" % math.ceil(left))
+            return no("Zu viele Versuche - gesperrt fuer %d s" % math.ceil(left))
+        name = msg.get("welt")
+        if not isinstance(name, str) or world_name_error(name):
+            return no("Weltname ungueltig")
+        if not self.create_pw:
+            return no("Rechte fehlen: auf diesem Hub ist das Loeschen von Welten nicht freigegeben (PW_CREATE_PW in der .env des Hubs)")
+        if not hmac.compare_digest(str(msg.get("anlege_pw", "")).encode(), self.create_pw.encode()):
+            self.brake_fail(ip, {"welt": name, "name": msg.get("name", "")}, "Anlege-Passwort falsch (Loeschen)")
+            return no("Rechte fehlen: Anlege-Passwort falsch")
+        with self.create_lock:
+            ws = self.worlds
+            w = ws.get(name)
+            if w is None:
+                return no("Diese Welt gibt es nicht (mehr)")
+            root = self.data_root.resolve()
+            reg = load_created(root)
+            if len(ws) <= 1:
+                return no("Das ist die letzte Welt")
+            if name not in reg:
+                return no("Diese Welt ist fest im Hub eingerichtet (.env) und laesst sich hier nicht loeschen")
+            with w.lock:
+                n = len(w.clients)
+                if n > 0:
+                    return no("Es spielen noch %d Mitspieler - erst rausgehen lassen" % n)
+                d = (root / name).resolve()
+                if d.parent != root:
+                    return no("Weltname ungueltig")
+                w.deleted = True   # ab jetzt: kein Speichern, keine Sperre, kein Beitritt
+                if w.save_timer is not None:
+                    w.save_timer.cancel()
+                    w.save_timer = None
+                w.dirty = False
+                try:
+                    w.release_lease()
+                    reg.pop(name, None)
+                    save_created(root, reg)
+                    shutil.rmtree(d)
+                except Exception:
+                    w.deleted = False
+                    sys.stderr.write("%s FEHLER Loeschen %s\n%s" % (time.strftime("%H:%M:%S"), name, traceback.format_exc()))
+                    sys.stderr.flush()
+                    return no("Loeschen auf dem Hub fehlgeschlagen - bitte spaeter erneut versuchen")
+            self.worlds = {k: v for k, v in ws.items() if k != name}   # neues Dict (wie beim Anlegen)
+            self.deleted_names.add(name.lower())
+        sys.stderr.write("%s WELT GELOESCHT %s (%d Welten uebrig)\n" % (time.strftime("%H:%M:%S"), name, len(self.worlds)))
+        sys.stderr.flush()
+        return dict(self.world_list(), t="world_delete", ok=True, reason="", welt=name)
 
     def drop_conn(self, request):
         with self.conn_lock:
