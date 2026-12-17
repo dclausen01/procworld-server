@@ -71,8 +71,8 @@ G_GAP = 1.2              # zwei Waechter derselben Ruine beginnen ihre Schlaege 
 GRID_NG = 41             # Waechter: 41 x 41 Zellen a 2 m (+-41 m), damit der 40-m-Umkreis begehbar ist
 # T161: Ausweichen vor Pfeilen je Art (nur wer den Schuetzen sieht: nicht dormant/hidden/stun/tot, Steinlaeufer nicht in der Erholung, Schuetze in
 # Sichtweite oder schon in Verfolgung), Seitschritt DODGE_STEP m. PW_DODGE (Umgebung) skaliert alle Chancen (0 = aus, fuer Pruefstaende).
-ARROW_DODGE = {"": 0.25, "runner": 0.33, "guard": 0.25, "wolf": 0.45, "giant": 0.0, "crab": 0.25, "frostwolf": 0.33, "alpha": 0.33, "lizard": 0.25}
-DODGE_SEE = {"": SIGHT_NIGHT, "runner": R_SIGHT_NIGHT, "guard": G_AGGRO_R, "wolf": W_SIGHT, "giant": GI_SCENT, "crab": 10.0, "frostwolf": 22.0, "alpha": 22.0, "lizard": 10.0}
+ARROW_DODGE = {"": 0.25, "runner": 0.33, "guard": 0.25, "wolf": 0.45, "giant": 0.0, "crab": 0.25, "frostwolf": 0.33, "alpha": 0.33, "lizard": 0.25, "eagle": 0.25}
+DODGE_SEE = {"": SIGHT_NIGHT, "runner": R_SIGHT_NIGHT, "guard": G_AGGRO_R, "wolf": W_SIGHT, "giant": GI_SCENT, "crab": 10.0, "frostwolf": 22.0, "alpha": 22.0, "lizard": 10.0, "eagle": 45.0}
 DODGE_STEP = 0.8
 DODGE_SCALE = float(os.environ.get("PW_DODGE", "1"))
 # T161: Felswurf des Riesen (aus mehr als TH_MIN bis TH_MAX m getroffen): Ziel = Ort des Schuetzen, Einschlag nach TH_WARN_S auf alle naeher als TH_R,
@@ -144,6 +144,13 @@ LZ_REACH, LZ_SIGHT, LZ_LOSE, LZ_REVIER = 2.0, 10.0, 16.0, 20.0
 LZ_SHORE_ATTACK, LZ_CHASE_LAND = 4.0, 6.0
 LZ_WINDUP_S, LZ_CD, LZ_GIVEUP_S = 0.5, 1.5, 3.0
 SHORE_N = 41
+# T333: Klippenadler (gleich scripts/creatures.gd). "alt" = Hoehe ueber dem Grund (der Hub kennt kein Gelaende; die Spieler melden ihre Hoehe "al"
+# und ob sie unter einem Dach sind "rf").
+E_HP = 6
+EA_SPEED, EA_DIVE, EA_ORBIT, EA_MID, EA_SWING, EA_LOW = 9.0, 22.0, 12.0, 32.0, 4.0, 25.0
+EA_SIGHT, EA_ABORT, EA_WARN_S, EA_GROUND_S, EA_CD, EA_HIT = 30.0, 45.0, 1.0, 1.5, 8.0, 1.5
+EA_AXE_ALT = 2.5     # hoeher reicht kein Hieb
+AIR_MSG = "Zu hoch in der Luft"
 # T330: Krabbenpanzer (Ablauf der Nachtkreatur mit eigenen Zahlen, gleich data/creatures.gd / scripts/creatures.gd). Treffer aus dem vorderen Kegel
 # (halber Winkel CRAB_ARMOR_DEG, Formel wie shield_blocks) machen nichts, von hinten (ebenso breit) das Doppelte. Sie dreht sich in jedem Zustand
 # hoechstens CRAB_TURN; die Zange greift nur nach vorn (CRAB_GRIP_DEG).
@@ -213,6 +220,10 @@ class Creature:
         sh = d.get("shore")
         self.shore_map = sh if self.lizard and isinstance(sh, str) and len(sh) == SHORE_N * SHORE_N and all("0" <= ch <= "l" for ch in sh) else None
         self.away = 0.0
+        self.prey = None
+        self.eagle = d.get("kind") == "eagle"   # T333
+        self.orb = (d.get("yaw", 0.0) - math.pi / 2.0)
+        self.alt, self.dcd = EA_MID if self.eagle else 0.0, 0.0
         self.face = float(d.get("yaw", 0.0))   # T330: Blick vor dem Schritt
         self.gn = GRID_NG if (self.guard or self.wolf or self.giant) else GRID_N
         self.scent = -1.0
@@ -277,12 +288,12 @@ class Creature:
 
     def engaged(self):
         """T358: gleichzeitig aktiv = greift an oder jagt, ohne zu warten (wie T313: Wartende zaehlen nicht)."""
-        if self.crowd or self.state in ("dead", "hidden", "dormant", "stun"):
+        if self.eagle or self.crowd or self.state in ("dead", "hidden", "dormant", "stun"):
             return False
         return self.atk != "" or (self.state == "chase" and getattr(self, "role", "") != "wait")
 
     def kind(self):
-        return self.frost if self.frost else "runner" if self.runner else ("guard" if self.guard else ("wolf" if self.wolf else ("giant" if self.giant else ("crab" if self.crab else ("lizard" if self.lizard else "")))))
+        return self.frost if self.frost else "runner" if self.runner else ("guard" if self.guard else ("wolf" if self.wolf else ("giant" if self.giant else ("crab" if self.crab else ("lizard" if self.lizard else ("eagle" if self.eagle else ""))))))
 
     def sees(self, px, pz):
         """T161: sieht die Kreatur den Schuetzen an (px, pz)?"""
@@ -307,13 +318,17 @@ class Creature:
             base = C_HP
         elif self.lizard:
             base = L_HP
+        elif self.eagle:
+            base = E_HP
         else:
             base = HP
         return round(base * ie.hp_factor(self.isle, VAR_HP[self.var]) * coop_factor(self.coop_n), 1)   # T154: Variante; T306: Insel (gedeckelt); T314: Koop
 
     def entry(self):
         e = [self.i, round(self.x, 2), round(self.z, 2), round(self.yaw, 3), self.state, self.atk, round(self.hp, 2)]
-        if self.giant and self.atk == "throw":
+        if self.eagle:
+            e += [round(self.alt, 2)]   # T333
+        elif self.giant and self.atk == "throw":
             e += [round(self.thx, 2), round(self.thz, 2)]   # T161: Ziel des Felswurfs
         elif self.runner and self.atk in ("jump", "recover"):
             e += [round(self.lx, 2), round(self.lz, 2), round(self.jx, 2), round(self.jz, 2)]   # T150: Landepunkt und Startpunkt des Sprungs
@@ -614,6 +629,8 @@ class CreatureSim:
                     c.prov, c.home_run, c.leash_home = None, False, False
                     c.flee, c.regen, c.regen_t, c.last_seen = 0.0, False, 0.0, None   # T312
                     c.hitters = set()   # T314
+                    if c.eagle:
+                        c.alt, c.dcd = EA_MID, EA_CD
                     c.hp = c.max_hp() / coop_factor(c.coop_n)
                     c.coop_n = 1
                     if c.guard:
@@ -982,6 +999,9 @@ class CreatureSim:
 
     def _step(self, c, dt, near, night, sight, lights, events):
         c.cd = max(c.cd - dt, 0.0)
+        if c.eagle:
+            self._eagle(c, dt, near, events)   # T333
+            return
         if c.lizard and c.state != "stun":
             self._lizard(c, dt, near, events)   # T332 (vor dem Licht-Ausweichen: sie scheut kein Feuer)
             return
@@ -1054,6 +1074,64 @@ class CreatureSim:
         if c.state == "patrol":
             if not c.walk(c.yaw, walk_spd * dt, lights):
                 c.yaw += 1.9
+
+    def _eagle(self, c, dt, near, events):
+        """T333: Klippenadler; wie Creatures._eagle_step. Ziel ist der naechste Spieler; wer unter einem Dach ist, wird nicht angeflogen."""
+        p = next((q for q in near if q["id"] == c.prey), None) if c.atk not in ("", "rise") else None
+        if p is None and c.atk in ("", "rise"):
+            free = [q for q in near if not q.get("roof")]
+            p = min(free, key=lambda q: _dist(q["x"], q["z"], c.x, c.z)) if free else None
+        dist = _dist(p["x"], p["z"], c.x, c.z) if p else 1e9
+        c.dcd = max(c.dcd - dt, 0.0)
+        if c.atk in ("", "rise"):
+            c.orb += EA_SPEED / EA_ORBIT * dt
+            gx, gz = c.hx + math.cos(c.orb) * EA_ORBIT, c.hz + math.sin(c.orb) * EA_ORBIT
+            d = _dist(c.x, c.z, gx, gz)
+            if d > 0.001:
+                step = min(EA_SPEED * dt, d)
+                c.yaw = math.atan2(gz - c.z, gx - c.x)
+                c.x += (gx - c.x) / d * step
+                c.z += (gz - c.z) / d * step
+            want = EA_MID + EA_SWING * math.sin(c.orb * 0.37)
+            c.alt += max(-EA_SPEED * dt, min(EA_SPEED * dt, want - c.alt))
+            c.state = "patrol"
+            if c.atk == "rise":
+                if c.alt >= EA_LOW:
+                    c.atk = ""
+            elif p and c.dcd <= 0.0 and dist <= EA_SIGHT and c.alt >= EA_LOW - 1.0:
+                c.atk, c.at, c.state, c.prey = "windup", 0.0, "chase", p["id"]
+            return
+        c.at += dt
+        c.state = "chase"
+        if c.atk != "ground" and (not p or dist > EA_ABORT or p.get("roof")):
+            c.atk, c.dcd = "rise", EA_CD
+            return
+        if c.atk == "windup":
+            c.yaw = math.atan2(p["z"] - c.z, p["x"] - c.x)
+            if c.at >= EA_WARN_S - EPS:
+                c.atk, c.at = "dive", 0.0
+        elif c.atk == "dive":
+            pa = max(float(p.get("alt", 0.0)), 0.0)
+            tx, ty, tz = p["x"] - c.x, pa + 0.8 - c.alt, p["z"] - c.z
+            d = math.sqrt(tx * tx + ty * ty + tz * tz)
+            c.yaw = math.atan2(tz, tx)
+            k = min(EA_DIVE * dt, d) / d if d > 1e-6 else 0.0
+            c.x, c.alt, c.z = c.x + tx * k, c.alt + ty * k, c.z + tz * k
+            if d - EA_DIVE * dt <= EA_HIT:
+                events.append(("cblock" if shield_blocks(p, c.x, c.z) else "cdamage", c.i, p["id"]))
+                c.dcd, c.at = EA_CD, 0.0
+                if p.get("glide"):
+                    c.atk = "rise"
+                else:
+                    bx, bz = c.x - p["x"], c.z - p["z"]
+                    n = math.hypot(bx, bz)
+                    bx, bz = (bx / n, bz / n) if n > 0.01 else (1.0, 0.0)
+                    c.atk, c.x, c.z, c.alt = "ground", p["x"] + bx * 1.2, p["z"] + bz * 1.2, pa
+                    c.yaw = math.atan2(-bz, -bx)
+            elif c.at > 6.0:
+                c.atk, c.dcd = "rise", EA_CD
+        elif c.at >= EA_GROUND_S - EPS:
+            c.atk = "rise"
 
     def _lizard(self, c, dt, near, events):
         """T332: Sumpfechse; wie Creatures._lizard_step."""
@@ -1458,6 +1536,8 @@ class CreatureSim:
             return {"ok": False, "reason": "bereits tot", "dead": True}
         if px is None or _dist(px, pz, c.x, c.z) > REACH_HIT:
             return {"ok": False, "reason": "zu weit weg (%.1f m, hoechstens %.1f)" % (_dist(px, pz, c.x, c.z) if px is not None else -1, REACH_HIT)}
+        if c.eagle and c.atk != "ground" and c.alt > EA_AXE_ALT:
+            return {"ok": False, "reason": AIR_MSG}   # T333: in der Luft zaehlt kein Hieb
         return self._apply_hit(c, dmg, px, pz, knock=True, pid=pid)
 
     @staticmethod
@@ -1529,12 +1609,19 @@ class CreatureSim:
             c.hitters.add(pid)   # T314: beteiligt (mindestens ein gelandeter Treffer)
         if c.hp <= 0:
             c.hp, c.state, c.atk, c.respawn = 0, "dead", "", RESPAWN_S
+            if c.eagle:
+                c.alt = 0.0
             if c.frost == "alpha":   # T331: das Rudel flieht
                 for o in self.list:
                     if o is not c and o.frost and o.pid == c.pid and o.state != "dead":
                         self._start_flee(o, px, pz)
                         o.flee, o.called = PACK_FLEE_S, False
             return {"ok": True, "hp": 0, "killed": True, "x": c.x, "z": c.z, "hitters": sorted(c.hitters, key=str)}
+        if c.eagle:   # T333: keine Betaeubung, kein Rueckstoss; ein Pfeil reizt ihn
+            if arrow:
+                c.dcd = 0.0
+            c.hp = round(c.hp, 2)
+            return {"ok": True, "hp": c.hp, "killed": False, "x": c.x, "z": c.z}
         ang = math.atan2(c.z - pz, c.x - px) if _dist(px, pz, c.x, c.z) > 0.01 else c.yaw + math.pi
         if knock and not c.guard and not c.giant:   # Pfeile stossen nicht zurueck; T153: der Riese wankt nicht
             c.walk(ang, KNOCKBACK / ie.speed_factor(c.isle), [])   # T306: Rueckstoss unabhaengig vom Inseltempo
