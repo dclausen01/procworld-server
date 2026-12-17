@@ -56,7 +56,7 @@ SIM_SPEED = float(os.environ.get("PW_SIM_SPEED", "1.0"))   # Pruefstand: Ponyzei
 CREATURE_TICK_S = 0.1      # T133: Kreaturen mit 10 Hz
 # T166: Beute je Art (gleiche Tabelle wie scripts/loot.gd), hoechstens LOOT_MAX liegend je Welt, Aufnehmen in LOOT_REACH m (mit Luft fuer Netzverzoegerung);
 # Raeucherwerk haelt Nachtkreaturen INCENSE_S s in INCENSE_R m fern.
-LOOT = {"": ("shadow_tooth", 1), "wolf": ("wolf_pelt", 1), "runner": ("stone_shard", 2), "guard": ("old_coin", 1), "giant": ("rock_heart", 1), "crab": ("armor_plate", 1), "frostwolf": ("frost_pelt", 1), "alpha": ("frost_pelt", 1), "lizard": ("lizard_skin", 1)}
+LOOT = {"": ("shadow_tooth", 1), "wolf": ("wolf_pelt", 1), "runner": ("stone_shard", 2), "guard": ("old_coin", 1), "giant": ("rock_heart", 1), "crab": ("armor_plate", 1), "frostwolf": ("frost_pelt", 1), "alpha": ("frost_pelt", 1), "lizard": ("lizard_skin", 1), "eagle": ("feather", 1)}
 LOOT_MAX = 20
 ORE_HARVESTS = 3     # T418 Teil B: Ernten je Erzader
 ORE_MAX_IDX = 64      # Hoehlen- und Aderkennung nach oben begrenzt (Muell wird abgewiesen)
@@ -499,7 +499,7 @@ class Seg:
         here = [c for c in self.clients() if c.pos is not None]
         if not here:
             return
-        players = [{"id": c.id, "x": c.pos["x"], "z": c.pos["z"], "yaw": c.pos.get("yaw", 0.0), "sh": c.pos.get("sh", False), "dw": bool(c.pos.get("dw", False)), "boat": c.pos.get("st") == "boat"} for c in here]   # T332: das Boot schuetzt   # T153: dw = im tiefen Wasser
+        players = [{"id": c.id, "x": c.pos["x"], "z": c.pos["z"], "yaw": c.pos.get("yaw", 0.0), "sh": c.pos.get("sh", False), "dw": bool(c.pos.get("dw", False)), "boat": c.pos.get("st") == "boat", "glide": c.pos.get("st") == "glide", "alt": c.pos.get("al", 0.0), "roof": c.pos.get("rf", False)} for c in here]   # T332: das Boot schuetzt   # T153: dw = im tiefen Wasser
         lights = [(c.pos["x"], c.pos["z"], c.pos.get("lr", 0.0)) for c in here if c.pos.get("lr", 0.0) > 0.0]
         repel = [(x, z, INCENSE_R) for x, z, t0 in self.incense.values() if now - t0 < INCENSE_S]   # T166: Raeucherwerk
         t0 = time.perf_counter()
@@ -1609,6 +1609,9 @@ class Handler(socketserver.StreamRequestHandler):
             pos["lr"] = float(lr) if isinstance(lr, (int, float)) and not isinstance(lr, bool) and 0.0 <= lr <= 12.0 else 0.0
             sh = msg.get("sh") is True   # T149: Schild oben (nur der Zustand; die Entscheidung trifft der Hub)
             pos["sh"] = sh
+            al = msg.get("al", 0.0)
+            pos["al"] = float(al) if isinstance(al, (int, float)) and not isinstance(al, bool) and 0.0 <= al <= 500.0 else 0.0   # T333: Hoehe ueber Grund
+            pos["rf"] = msg.get("rf") is True   # T333: unter einem Dach
             pos["dw"] = msg.get("dw") is True   # T153: Spieler im tiefen Wasser (>= 1,5 m; der Hub kennt kein Gelaende): verwischt die Spur des Wolfs
             key = seg_key(msg.get("seg"), c.seg)   # T174/T188a: Segment des Spielers; Positionen sind lokal darin
             with w.lock:
