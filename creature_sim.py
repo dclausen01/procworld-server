@@ -71,8 +71,8 @@ G_GAP = 1.2              # zwei Waechter derselben Ruine beginnen ihre Schlaege 
 GRID_NG = 41             # Waechter: 41 x 41 Zellen a 2 m (+-41 m), damit der 40-m-Umkreis begehbar ist
 # T161: Ausweichen vor Pfeilen je Art (nur wer den Schuetzen sieht: nicht dormant/hidden/stun/tot, Steinlaeufer nicht in der Erholung, Schuetze in
 # Sichtweite oder schon in Verfolgung), Seitschritt DODGE_STEP m. PW_DODGE (Umgebung) skaliert alle Chancen (0 = aus, fuer Pruefstaende).
-ARROW_DODGE = {"": 0.25, "runner": 0.33, "guard": 0.25, "wolf": 0.45, "giant": 0.0, "crab": 0.25, "frostwolf": 0.33, "alpha": 0.33}
-DODGE_SEE = {"": SIGHT_NIGHT, "runner": R_SIGHT_NIGHT, "guard": G_AGGRO_R, "wolf": W_SIGHT, "giant": GI_SCENT, "crab": 10.0, "frostwolf": 22.0, "alpha": 22.0}
+ARROW_DODGE = {"": 0.25, "runner": 0.33, "guard": 0.25, "wolf": 0.45, "giant": 0.0, "crab": 0.25, "frostwolf": 0.33, "alpha": 0.33, "lizard": 0.25}
+DODGE_SEE = {"": SIGHT_NIGHT, "runner": R_SIGHT_NIGHT, "guard": G_AGGRO_R, "wolf": W_SIGHT, "giant": GI_SCENT, "crab": 10.0, "frostwolf": 22.0, "alpha": 22.0, "lizard": 10.0}
 DODGE_STEP = 0.8
 DODGE_SCALE = float(os.environ.get("PW_DODGE", "1"))
 # T161: Felswurf des Riesen (aus mehr als TH_MIN bis TH_MAX m getroffen): Ziel = Ort des Schuetzen, Einschlag nach TH_WARN_S auf alle naeher als TH_R,
@@ -135,6 +135,15 @@ F_HP, A_HP = 8, 12
 F_SIGHT_DAY, F_SIGHT_NIGHT, F_REVIER = 15.0, 22.0, 60.0
 HOWL_R, HOWL_LOSE, PACK_FLEE_S = 60.0, 85.0, 10.0
 ALPHA_SCALE = 1.25
+# T332: Sumpfechse (gleich scripts/creatures.gd). "Ufer" ist der Rand zum Wasser; die Uferkarte "shore" (SHORE_N x SHORE_N Zellen a 1 m um die Heimat,
+# je Zelle der Abstand zum Wasser in halben Metern als Zeichen ab "0") kommt vom Client. Angriff auf Spieler <= LZ_SHORE_ATTACK vom Wasser (nicht im Boot),
+# an Land hoechstens LZ_CHASE_LAND weit.
+L_HP = 12
+LZ_SPEED, LZ_WATER_SPEED = 1.0, 4.0
+LZ_REACH, LZ_SIGHT, LZ_LOSE, LZ_REVIER = 2.0, 10.0, 16.0, 20.0
+LZ_SHORE_ATTACK, LZ_CHASE_LAND = 4.0, 6.0
+LZ_WINDUP_S, LZ_CD, LZ_GIVEUP_S = 0.5, 1.5, 3.0
+SHORE_N = 41
 # T330: Krabbenpanzer (Ablauf der Nachtkreatur mit eigenen Zahlen, gleich data/creatures.gd / scripts/creatures.gd). Treffer aus dem vorderen Kegel
 # (halber Winkel CRAB_ARMOR_DEG, Formel wie shield_blocks) machen nichts, von hinten (ebenso breit) das Doppelte. Sie dreht sich in jedem Zustand
 # hoechstens CRAB_TURN; die Zange greift nur nach vorn (CRAB_GRIP_DEG).
@@ -200,6 +209,10 @@ class Creature:
         self.called, self.howled = False, False
         self.giant = d.get("kind") == "giant"
         self.crab = d.get("kind") == "crab"   # T330
+        self.lizard = d.get("kind") == "lizard"   # T332
+        sh = d.get("shore")
+        self.shore_map = sh if self.lizard and isinstance(sh, str) and len(sh) == SHORE_N * SHORE_N and all("0" <= ch <= "l" for ch in sh) else None
+        self.away = 0.0
         self.face = float(d.get("yaw", 0.0))   # T330: Blick vor dem Schritt
         self.gn = GRID_NG if (self.guard or self.wolf or self.giant) else GRID_N
         self.scent = -1.0
@@ -269,7 +282,7 @@ class Creature:
         return self.atk != "" or (self.state == "chase" and getattr(self, "role", "") != "wait")
 
     def kind(self):
-        return self.frost if self.frost else "runner" if self.runner else ("guard" if self.guard else ("wolf" if self.wolf else ("giant" if self.giant else ("crab" if self.crab else ""))))
+        return self.frost if self.frost else "runner" if self.runner else ("guard" if self.guard else ("wolf" if self.wolf else ("giant" if self.giant else ("crab" if self.crab else ("lizard" if self.lizard else "")))))
 
     def sees(self, px, pz):
         """T161: sieht die Kreatur den Schuetzen an (px, pz)?"""
@@ -292,6 +305,8 @@ class Creature:
             base = GI_HP
         elif self.crab:
             base = C_HP
+        elif self.lizard:
+            base = L_HP
         else:
             base = HP
         return round(base * ie.hp_factor(self.isle, VAR_HP[self.var]) * coop_factor(self.coop_n), 1)   # T154: Variante; T306: Insel (gedeckelt); T314: Koop
@@ -313,7 +328,24 @@ class Creature:
             return "0"
         return self.grid[cz * self.gn + cx]
 
+    def shore(self, x, z):
+        """T332: Abstand (m) von (x, z) zum Wasser laut Uferkarte (bilinear); ohne Karte oder ausserhalb 99."""
+        if self.shore_map is None:
+            return 99.0
+        fx, fz = x - self.hx + SHORE_N // 2, z - self.hz + SHORE_N // 2
+        if not (0.0 <= fx <= SHORE_N - 1 and 0.0 <= fz <= SHORE_N - 1):
+            return 99.0
+        i, j = min(int(fx), SHORE_N - 2), min(int(fz), SHORE_N - 2)
+
+        def v(a, b):
+            return (ord(self.shore_map[b * SHORE_N + a]) - 48) * 0.5
+        lo = v(i, j) + (v(i + 1, j) - v(i, j)) * (fx - i)
+        hi = v(i, j + 1) + (v(i + 1, j + 1) - v(i, j + 1)) * (fx - i)
+        return lo + (hi - lo) * (fz - j)
+
     def walkable(self, x, z):
+        if self.lizard:
+            return self.shore(x, z) <= LZ_CHASE_LAND
         if self.grid is None:
             return True
         cx = int((x - self.hx) / GRID_CELL + self.gn / 2.0)
@@ -370,7 +402,7 @@ class Creature:
         return self.walls.line_blocked(self.x, self.z, px, pz, 0.0, solid_only=True)
 
     def revier_r(self):
-        return R_REVIER if self.runner else (G_AGGRO_R if self.guard else ((F_REVIER if self.frost else W_REVIER) if self.wolf else (GI_REVIER if self.giant else (C_REVIER if self.crab else REVIER_R))))
+        return R_REVIER if self.runner else (G_AGGRO_R if self.guard else ((F_REVIER if self.frost else W_REVIER) if self.wolf else (GI_REVIER if self.giant else (C_REVIER if self.crab else (LZ_REVIER if self.lizard else REVIER_R)))))
 
     def walk(self, ang, dist, lights, goal=None, extra=0.0):
         dist *= ie.speed_factor(self.isle)   # T306: Tempo des Inseltyps (alle Gangarten)
@@ -386,7 +418,7 @@ class Creature:
             nx, nz = self.hx + offx / r * rr, self.hz + offz / r * rr
         if not self.walkable(nx, nz):
             return False
-        if not self.guard and not self.giant and in_light(nx, nz, lights) and not in_light(self.x, self.z, lights):
+        if not self.guard and not self.giant and not self.lizard and in_light(nx, nz, lights) and not in_light(self.x, self.z, lights):
             return False   # T151: Waechter meiden kein Licht
         if walled and dist > 1e-4 and math.hypot(nx - self.x, nz - self.z) < dist * MIN_PROGRESS and not (goal is not None and self.stuck):
             return False   # T223: an der Wand festgelaufen (ohne Weg zum Ziel bleibt sie an der naechsten Stelle stehen)
@@ -950,6 +982,9 @@ class CreatureSim:
 
     def _step(self, c, dt, near, night, sight, lights, events):
         c.cd = max(c.cd - dt, 0.0)
+        if c.lizard and c.state != "stun":
+            self._lizard(c, dt, near, events)   # T332 (vor dem Licht-Ausweichen: sie scheut kein Feuer)
+            return
         target = min(near, key=lambda p: _dist(p["x"], p["z"], c.x, c.z)) if near else FAR   # der naechste Spieler wird angegriffen (T224: gereizt ohne Spieler nahe)
         dist = _dist(target["x"], target["z"], c.x, c.z)
         # aus dem Licht weichen
@@ -1019,6 +1054,54 @@ class CreatureSim:
         if c.state == "patrol":
             if not c.walk(c.yaw, walk_spd * dt, lights):
                 c.yaw += 1.9
+
+    def _lizard(self, c, dt, near, events):
+        """T332: Sumpfechse; wie Creatures._lizard_step."""
+        prey = [q for q in near if not q.get("boat")]
+        p = min(prey, key=lambda q: _dist(q["x"], q["z"], c.x, c.z)) if prey else None
+        dist = _dist(p["x"], p["z"], c.x, c.z) if p else 1e9
+        if c.atk:
+            c.at += dt
+            if c.atk == "windup":
+                if p:
+                    c.yaw = math.atan2(p["z"] - c.z, p["x"] - c.x)
+                if c.at >= LZ_WINDUP_S - EPS:
+                    if p and dist <= LZ_REACH * STRIKE_REACH and not c.walled(p["x"], p["z"]):
+                        events.append(("cblock" if shield_blocks(p, c.x, c.z) else "cdamage", c.i, p["id"]))
+                    c.atk, c.at, c.cd = "strike", 0.0, LZ_CD
+            elif c.atk == "strike":
+                if c.at >= STRIKE_S:
+                    c.atk, c.at = "recover", 0.0
+            elif c.at >= RECOVER_S:
+                c.atk, c.at = "", 0.0
+            return
+        c.prov = None   # ein Pfeil reizt sie (Jagd), ohne fremden Weg
+        if c.state != "chase":
+            near_water = [q for q in prey if c.shore(q["x"], q["z"]) <= LZ_SHORE_ATTACK and _dist(q["x"], q["z"], c.x, c.z) <= LZ_SIGHT]
+            if near_water:
+                c.state, c.away = "chase", 0.0
+        spd = (LZ_WATER_SPEED if c.shore(c.x, c.z) <= 0.25 else LZ_SPEED)
+        if c.state == "chase":
+            c.away = 0.0 if p and c.shore(p["x"], p["z"]) <= LZ_CHASE_LAND + LZ_REACH else c.away + dt
+            if not p or dist > LZ_LOSE or c.away >= LZ_GIVEUP_S:
+                c.state = "return"
+                return
+            ang = math.atan2(p["z"] - c.z, p["x"] - c.x)
+            if dist > LZ_REACH * 0.9:
+                step = min(spd * dt, (dist - LZ_REACH * 0.8) / ie.speed_factor(c.isle))
+                for off in (0.0, 0.6, -0.6, 1.2, -1.2):
+                    if c.walk(ang + off, step, []):
+                        break
+            elif c.cd <= 0.0:
+                c.atk, c.at = "windup", 0.0
+            c.yaw = ang
+            return
+        if c.state == "return":
+            back = _dist(c.x, c.z, c.hx, c.hz)
+            if back < 0.5:
+                c.state = "rest"
+            else:
+                c.walk(math.atan2(c.hz - c.z, c.hx - c.x), min(spd * dt, back), [])
 
     def _runner(self, c, dt, target, dist, night, lights, events):
         """T150: Steinlaeufer. Verfolgen -> Ducken -> Sprung (feste Strecke) -> Erholung. Auf ebenem Grund (Zelle "1") verliert er den Spieler nach R_LOSE_S."""
