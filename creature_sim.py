@@ -71,8 +71,8 @@ G_GAP = 1.2              # zwei Waechter derselben Ruine beginnen ihre Schlaege 
 GRID_NG = 41             # Waechter: 41 x 41 Zellen a 2 m (+-41 m), damit der 40-m-Umkreis begehbar ist
 # T161: Ausweichen vor Pfeilen je Art (nur wer den Schuetzen sieht: nicht dormant/hidden/stun/tot, Steinlaeufer nicht in der Erholung, Schuetze in
 # Sichtweite oder schon in Verfolgung), Seitschritt DODGE_STEP m. PW_DODGE (Umgebung) skaliert alle Chancen (0 = aus, fuer Pruefstaende).
-ARROW_DODGE = {"": 0.25, "runner": 0.33, "guard": 0.25, "wolf": 0.45, "giant": 0.0, "crab": 0.25}
-DODGE_SEE = {"": SIGHT_NIGHT, "runner": R_SIGHT_NIGHT, "guard": G_AGGRO_R, "wolf": W_SIGHT, "giant": GI_SCENT, "crab": 10.0}
+ARROW_DODGE = {"": 0.25, "runner": 0.33, "guard": 0.25, "wolf": 0.45, "giant": 0.0, "crab": 0.25, "frostwolf": 0.33, "alpha": 0.33}
+DODGE_SEE = {"": SIGHT_NIGHT, "runner": R_SIGHT_NIGHT, "guard": G_AGGRO_R, "wolf": W_SIGHT, "giant": GI_SCENT, "crab": 10.0, "frostwolf": 22.0, "alpha": 22.0}
 DODGE_STEP = 0.8
 DODGE_SCALE = float(os.environ.get("PW_DODGE", "1"))
 # T161: Felswurf des Riesen (aus mehr als TH_MIN bis TH_MAX m getroffen): Ziel = Ort des Schuetzen, Einschlag nach TH_WARN_S auf alle naeher als TH_R,
@@ -115,8 +115,8 @@ FEINT_R, FEINT_S = 4.0, 0.4      # Wolf und Steinlaeufer: einmal je Begegnung be
 SEEK_IN = 1.5
 FLEE_FRAC, FLEE_S = 0.25, 8.0
 REGEN_S, REGEN_HP = 10.0, 1.0
-FLEE_KINDS = ("", "runner", "wolf")
-SEEK_KINDS = ("", "runner", "wolf", "giant")
+FLEE_KINDS = ("", "runner", "wolf", "frostwolf", "alpha")
+SEEK_KINDS = ("", "runner", "wolf", "giant", "frostwolf", "alpha")
 
 
 # T313: Gruppen. Jagende Kreaturen derselben Art im Umkreis PACK_R um denselben Spieler bilden eine Gruppe (Waechter haben ihre eigene, T151; der
@@ -127,7 +127,14 @@ PACK_R = 20.0
 PACK_ACTIVE = 3
 FLANK_RING, WAIT_RING = 2.0, 4.0
 PACK_SWITCH_MIN, PACK_SWITCH_MAX = 4.0, 6.0
-PACK_KINDS = ("", "runner", "wolf", "crab")
+PACK_KINDS = ("", "runner", "wolf", "crab", "frostwolf", "alpha")
+# T331: Frostwolf-Rudel (gleich scripts/creatures.gd). Ablauf des Schattenwolfs, aber auch tags wach (Sicht F_SIGHT_DAY). Der Leitwolf ruft beim
+# Entdecken alle Rudelmitglieder ("pid") im Umkreis HOWL_R; faellt er, fliehen die uebrigen PACK_FLEE_S lang.
+FROST_KINDS = ("frostwolf", "alpha")
+F_HP, A_HP = 8, 12
+F_SIGHT_DAY, F_SIGHT_NIGHT, F_REVIER = 15.0, 22.0, 60.0
+HOWL_R, HOWL_LOSE, PACK_FLEE_S = 60.0, 85.0, 10.0
+ALPHA_SCALE = 1.25
 # T330: Krabbenpanzer (Ablauf der Nachtkreatur mit eigenen Zahlen, gleich data/creatures.gd / scripts/creatures.gd). Treffer aus dem vorderen Kegel
 # (halber Winkel CRAB_ARMOR_DEG, Formel wie shield_blocks) machen nichts, von hinten (ebenso breit) das Doppelte. Sie dreht sich in jedem Zustand
 # hoechstens CRAB_TURN; die Zange greift nur nach vorn (CRAB_GRIP_DEG).
@@ -186,7 +193,11 @@ class Creature:
         grid = d.get("grid")
         self.runner = d.get("kind") == "runner"
         self.guard = d.get("kind") == "guard"
-        self.wolf = d.get("kind") == "wolf"
+        self.frost = str(d.get("kind", "")) if d.get("kind") in FROST_KINDS else ""   # T331: "frostwolf" | "alpha"
+        self.wolf = d.get("kind") == "wolf" or bool(self.frost)   # wolfsartig (Ablauf)
+        pid = d.get("pid", -1)
+        self.pid = pid if isinstance(pid, int) and not isinstance(pid, bool) else -1
+        self.called, self.howled = False, False
         self.giant = d.get("kind") == "giant"
         self.crab = d.get("kind") == "crab"   # T330
         self.face = float(d.get("yaw", 0.0))   # T330: Blick vor dem Schritt
@@ -258,7 +269,7 @@ class Creature:
         return self.atk != "" or (self.state == "chase" and getattr(self, "role", "") != "wait")
 
     def kind(self):
-        return "runner" if self.runner else ("guard" if self.guard else ("wolf" if self.wolf else ("giant" if self.giant else ("crab" if self.crab else ""))))
+        return self.frost if self.frost else "runner" if self.runner else ("guard" if self.guard else ("wolf" if self.wolf else ("giant" if self.giant else ("crab" if self.crab else ""))))
 
     def sees(self, px, pz):
         """T161: sieht die Kreatur den Schuetzen an (px, pz)?"""
@@ -273,6 +284,8 @@ class Creature:
             base = R_HP
         elif self.guard:
             base = G_HP
+        elif self.frost:
+            base = A_HP if self.frost == "alpha" else F_HP
         elif self.wolf:
             base = W_HP
         elif self.giant:
@@ -310,7 +323,7 @@ class Creature:
         return self.grid[cz * self.gn + cx] in ("1", "2")
 
     def body_r(self):
-        return BODY_R * (G_SCALE if self.guard else (GI_SCALE if self.giant else 1.0))
+        return BODY_R * (G_SCALE if self.guard else (GI_SCALE if self.giant else (ALPHA_SCALE if self.frost == "alpha" else 1.0)))
 
     def sweep(self, x0, z0, x1, z1):
         """T223: von (x0, z0) nach (x1, z1) in Teilschritten, jeder aus den Modulen geschoben (gleitet an Waenden entlang)."""
@@ -357,7 +370,7 @@ class Creature:
         return self.walls.line_blocked(self.x, self.z, px, pz, 0.0, solid_only=True)
 
     def revier_r(self):
-        return R_REVIER if self.runner else (G_AGGRO_R if self.guard else (W_REVIER if self.wolf else (GI_REVIER if self.giant else (C_REVIER if self.crab else REVIER_R))))
+        return R_REVIER if self.runner else (G_AGGRO_R if self.guard else ((F_REVIER if self.frost else W_REVIER) if self.wolf else (GI_REVIER if self.giant else (C_REVIER if self.crab else REVIER_R))))
 
     def walk(self, ang, dist, lights, goal=None, extra=0.0):
         dist *= ie.speed_factor(self.isle)   # T306: Tempo des Inseltyps (alle Gangarten)
@@ -554,6 +567,7 @@ class CreatureSim:
         self.clock += dt
         self._groups_tick(dt, players)
         self._dt = dt
+        self._night = night   # T331: echte Nacht (nicht die "Nord ist wach"-Rechnung)
         self._packs_tick(players)   # T313
         crabs = [c for c in self.list if c.crab]
         for c in crabs:
@@ -585,13 +599,17 @@ class CreatureSim:
             self._coop_scale(c, players)   # T314
             self._regen(c, dt)   # T312: die Heilung laeuft auch ohne Spieler in der Naehe
             near = [p for p in players if _dist(p["x"], p["z"], c.hx, c.hz) <= ACTIVE_R]
+            if c.called and not near:   # T331: gerufen - er kommt, auch wenn der Spieler fern von seiner Heimat steht
+                near = [p for p in players if _dist(p["x"], p["z"], c.x, c.z) <= HOWL_LOSE]
+                if not near:
+                    c.called = False
             if c.home_run and c.state not in ("return", "flee"):
                 c.home_run = False
             c.active = bool(near) or (c.guard and c.state in ("chase", "return", "retreat")) or c.prov is not None or c.home_run   # T151: ein Waechter kehrt auch heim, wenn keiner zusieht (T201: auch im Rueckzug); T224: gereizt oder auf dem Heimweg danach
             if not c.active:
                 c.crowd = False
                 continue
-            if c.crowd and players and not (c.wolf and not night):
+            if c.crowd and players and not (c.wolf and not c.frost and not night):
                 self._hold_off(c, dt, players, lights)   # T358
                 shown.append(c)
                 continue
@@ -605,7 +623,7 @@ class CreatureSim:
                 self._seek_after(c, was, near)
                 shown.append(c)
                 continue
-            if c.wolf and not night:   # T153: tags verborgen, am Platz
+            if c.wolf and not c.frost and not night:   # T153: tags verborgen, am Platz (T331: Frostwoelfe nicht)
                 if c.state != "hidden":
                     c.state, c.atk, c.scent, c.x, c.z, c.crowd = "hidden", "", -1.0, c.hx, c.hz, False
                     shown.append(c)
@@ -691,7 +709,7 @@ class CreatureSim:
                 continue
             p = min(players, key=lambda q: _dist(q["x"], q["z"], c.x, c.z))
             if _dist(p["x"], p["z"], c.x, c.z) <= PACK_R:
-                members.setdefault((p.get("id"), c.kind()), (p, []))[1].append(c)
+                members.setdefault((p.get("id"), "frostwolf" if c.frost else c.kind()), (p, []))[1].append(c)
         alive = {}
         for key, (p, cs_) in members.items():
             if len(cs_) < 2:
@@ -842,7 +860,7 @@ class CreatureSim:
             ang = math.atan2(c.z - c.fz, c.x - c.fx)
             spd = self._flee_speed(c, night)
             for off in (0.0, 0.6, -0.6, 1.2, -1.2, 1.8, -1.8):
-                if c.walk(ang + off, spd * dt, lights):
+                if c.walk(ang + off, spd * dt, lights, None, HOWL_R if c.frost else 0.0):   # T331: die Flucht endet nicht am Revierrand
                     break
             c.flee -= dt
             if c.flee <= EPS:
@@ -957,6 +975,7 @@ class CreatureSim:
             return
         if c.wolf:
             self._wolf(c, dt, target, dist, lights, events)
+            self._howl_check(c)   # T331
             return
         if c.atk:
             self._attack(c, dt, target, lights, events)
@@ -1164,6 +1183,21 @@ class CreatureSim:
             c.due = planned + G_PERIOD
             g["next_atk"] = planned + G_GAP
 
+    def _howl_check(self, c):
+        """T331: Entdeckt der Leitwolf den Spieler (er jagt), heult er einmal und ruft sein Rudel im Umkreis HOWL_R."""
+        if c.frost != "alpha":
+            return
+        if c.state != "chase":
+            if c.state in ("rest", "patrol", "return"):
+                c.howled = False
+            return
+        if c.howled:
+            return
+        c.howled = True
+        for o in self.list:
+            if o is not c and o.frost and o.pid == c.pid and o.state in ("rest", "patrol", "return", "chase") and _dist(o.x, o.z, c.x, c.z) <= HOWL_R:
+                o.called, o.state = True, "chase"
+
     def _wolf(self, c, dt, target, dist, lights, events):
         """T153: Schattenwolf (nachts). Biss im Kegel nach W_WINDUP_S; Ziel im tiefen Wasser (pos.dw) -> nach W_SCENT_S Spur weg, heim."""
         if c.state == "hidden":
@@ -1199,7 +1233,12 @@ class CreatureSim:
                 c.walk(math.atan2(c.hz - c.z, c.hx - c.x), W_WALK * 2.0 * dt, lights, (c.hx, c.hz))
             return
         chasing = c.state == "chase"
-        if dist < W_SIGHT or (chasing and dist < W_LOSE):
+        sight, lose = W_SIGHT, W_LOSE
+        if c.frost:   # T331
+            sight = F_SIGHT_NIGHT if self._night else F_SIGHT_DAY
+            if c.called:
+                sight = lose = HOWL_LOSE
+        if dist < sight or (chasing and dist < lose):
             c.state = "chase"
             ang = math.atan2(target["z"] - c.z, target["x"] - c.x)
             c.yaw = ang
@@ -1220,6 +1259,7 @@ class CreatureSim:
         if chasing:
             c.state, c.t, c.scent = "rest", 1.5, -1.0
             c.feinted, c.pause = False, 0.0   # T311
+            c.called = False   # T331
         c.t -= dt
         if c.t <= 0.0:
             if c.state == "patrol":
@@ -1406,6 +1446,11 @@ class CreatureSim:
             c.hitters.add(pid)   # T314: beteiligt (mindestens ein gelandeter Treffer)
         if c.hp <= 0:
             c.hp, c.state, c.atk, c.respawn = 0, "dead", "", RESPAWN_S
+            if c.frost == "alpha":   # T331: das Rudel flieht
+                for o in self.list:
+                    if o is not c and o.frost and o.pid == c.pid and o.state != "dead":
+                        self._start_flee(o, px, pz)
+                        o.flee, o.called = PACK_FLEE_S, False
             return {"ok": True, "hp": 0, "killed": True, "x": c.x, "z": c.z, "hitters": sorted(c.hitters, key=str)}
         ang = math.atan2(c.z - pz, c.x - px) if _dist(px, pz, c.x, c.z) > 0.01 else c.yaw + math.pi
         if knock and not c.guard and not c.giant:   # Pfeile stossen nicht zurueck; T153: der Riese wankt nicht
