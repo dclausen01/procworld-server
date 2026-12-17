@@ -71,8 +71,8 @@ G_GAP = 1.2              # zwei Waechter derselben Ruine beginnen ihre Schlaege 
 GRID_NG = 41             # Waechter: 41 x 41 Zellen a 2 m (+-41 m), damit der 40-m-Umkreis begehbar ist
 # T161: Ausweichen vor Pfeilen je Art (nur wer den Schuetzen sieht: nicht dormant/hidden/stun/tot, Steinlaeufer nicht in der Erholung, Schuetze in
 # Sichtweite oder schon in Verfolgung), Seitschritt DODGE_STEP m. PW_DODGE (Umgebung) skaliert alle Chancen (0 = aus, fuer Pruefstaende).
-ARROW_DODGE = {"": 0.25, "runner": 0.33, "guard": 0.25, "wolf": 0.45, "giant": 0.0}
-DODGE_SEE = {"": SIGHT_NIGHT, "runner": R_SIGHT_NIGHT, "guard": G_AGGRO_R, "wolf": W_SIGHT, "giant": GI_SCENT}
+ARROW_DODGE = {"": 0.25, "runner": 0.33, "guard": 0.25, "wolf": 0.45, "giant": 0.0, "crab": 0.25}
+DODGE_SEE = {"": SIGHT_NIGHT, "runner": R_SIGHT_NIGHT, "guard": G_AGGRO_R, "wolf": W_SIGHT, "giant": GI_SCENT, "crab": 10.0}
 DODGE_STEP = 0.8
 DODGE_SCALE = float(os.environ.get("PW_DODGE", "1"))
 # T161: Felswurf des Riesen (aus mehr als TH_MIN bis TH_MAX m getroffen): Ziel = Ort des Schuetzen, Einschlag nach TH_WARN_S auf alle naeher als TH_R,
@@ -127,7 +127,19 @@ PACK_R = 20.0
 PACK_ACTIVE = 3
 FLANK_RING, WAIT_RING = 2.0, 4.0
 PACK_SWITCH_MIN, PACK_SWITCH_MAX = 4.0, 6.0
-PACK_KINDS = ("", "runner", "wolf")
+PACK_KINDS = ("", "runner", "wolf", "crab")
+# T330: Krabbenpanzer (Ablauf der Nachtkreatur mit eigenen Zahlen, gleich data/creatures.gd / scripts/creatures.gd). Treffer aus dem vorderen Kegel
+# (halber Winkel CRAB_ARMOR_DEG, Formel wie shield_blocks) machen nichts, von hinten (ebenso breit) das Doppelte. Sie dreht sich in jedem Zustand
+# hoechstens CRAB_TURN; die Zange greift nur nach vorn (CRAB_GRIP_DEG).
+C_HP = 12
+C_WALK, C_SPEED = 0.6, 1.5
+C_SIGHT, C_LOSE, C_REVIER = 10.0, 16.0, 12.0
+C_ATTACK_R, C_ATTACK_CD = 1.5, 1.5
+CRAB_TURN = math.radians(90.0)
+CRAB_ARMOR_DEG = 45.0
+CRAB_BACK_X = 2
+CRAB_GRIP_DEG = 90.0
+ARMOR_MSG = "Der Panzer haelt - von hinten treffen"
 # T314: Koop-Skalierung. Beim Aggro zaehlt der Hub die Spieler im Umkreis COOP_R um die Kreatur (hoechstens COOP_MAX); Leben x (1 + COOP_STEP * (n - 1)).
 # Kommt einer spaeter dazu, steigt das Leben anteilig (der Anteil bleibt); erst wenn die Begegnung endet (ruhig, daheim), faellt es anteilig zurueck.
 # Gruppen-Obergrenze PACK_ACTIVE + 1 je weiterem Spieler (im selben Umkreis um den Spieler der Gruppe).
@@ -176,6 +188,8 @@ class Creature:
         self.guard = d.get("kind") == "guard"
         self.wolf = d.get("kind") == "wolf"
         self.giant = d.get("kind") == "giant"
+        self.crab = d.get("kind") == "crab"   # T330
+        self.face = float(d.get("yaw", 0.0))   # T330: Blick vor dem Schritt
         self.gn = GRID_NG if (self.guard or self.wolf or self.giant) else GRID_N
         self.scent = -1.0
         v = d.get("var", 1)
@@ -244,7 +258,7 @@ class Creature:
         return self.atk != "" or (self.state == "chase" and getattr(self, "role", "") != "wait")
 
     def kind(self):
-        return "runner" if self.runner else ("guard" if self.guard else ("wolf" if self.wolf else ("giant" if self.giant else "")))
+        return "runner" if self.runner else ("guard" if self.guard else ("wolf" if self.wolf else ("giant" if self.giant else ("crab" if self.crab else ""))))
 
     def sees(self, px, pz):
         """T161: sieht die Kreatur den Schuetzen an (px, pz)?"""
@@ -263,6 +277,8 @@ class Creature:
             base = W_HP
         elif self.giant:
             base = GI_HP
+        elif self.crab:
+            base = C_HP
         else:
             base = HP
         return round(base * ie.hp_factor(self.isle, VAR_HP[self.var]) * coop_factor(self.coop_n), 1)   # T154: Variante; T306: Insel (gedeckelt); T314: Koop
@@ -341,7 +357,7 @@ class Creature:
         return self.walls.line_blocked(self.x, self.z, px, pz, 0.0, solid_only=True)
 
     def revier_r(self):
-        return R_REVIER if self.runner else (G_AGGRO_R if self.guard else (W_REVIER if self.wolf else (GI_REVIER if self.giant else REVIER_R)))
+        return R_REVIER if self.runner else (G_AGGRO_R if self.guard else (W_REVIER if self.wolf else (GI_REVIER if self.giant else (C_REVIER if self.crab else REVIER_R))))
 
     def walk(self, ang, dist, lights, goal=None, extra=0.0):
         dist *= ie.speed_factor(self.isle)   # T306: Tempo des Inseltyps (alle Gangarten)
@@ -380,6 +396,13 @@ def shield_blocks(target, cx, cz):
     fx, fz = -math.sin(yaw), -math.cos(yaw)   # Godot: Blick = -Z, um yaw gedreht
     cosang = (dx * fx + dz * fz) / d
     return cosang >= math.cos(math.radians(SHIELD_HALF_DEG))
+
+
+def face_angle(c, x, z):
+    """T330: Winkel (Grad) zwischen der Blickrichtung von c und der Richtung zum Punkt (x, z)."""
+    if _dist(x, z, c.x, c.z) < 1e-3:
+        return 0.0
+    return math.degrees(abs((math.atan2(z - c.z, x - c.x) - c.yaw + math.pi) % math.tau - math.pi))
 
 
 def cone(c, x, z, r, deg):
@@ -532,6 +555,9 @@ class CreatureSim:
         self._groups_tick(dt, players)
         self._dt = dt
         self._packs_tick(players)   # T313
+        crabs = [c for c in self.list if c.crab]
+        for c in crabs:
+            c.face = c.yaw   # T330: Blick vor diesem Schritt (die Drehrate wird am Ende begrenzt)
         for c in self.list:
             if c.state == "dead":
                 c.respawn -= dt   # die Uhr laeuft auch ohne Spieler weiter
@@ -592,12 +618,28 @@ class CreatureSim:
             sp = ie.spec(c.isle)   # T306: Nord auch tagsueber wach (rechnet wie nachts); Mischwald lauert (Sicht tags 8 m)
             c_night = night or sp == "frost"
             c_sight = SIGHT_NIGHT if c_night else (ie.LAUERN_SIGHT_DAY if sp == "lauern" else SIGHT_DAY)
+            if c.crab:
+                c_sight = C_SIGHT
             self._step(c, dt, near, c_night, c_sight, lights + list(repel) if not (c.runner or c.wolf) else lights, events)
             self._seek_after(c, was, near)   # T312
             shown.append(c)
+        self._crab_turn(dt, crabs, players)   # T330
         self._crowd_limit(players)   # T358
         out = [c.entry() for c in shown]
         return out, events
+
+    @staticmethod
+    def _crab_turn(dt, crabs, players):
+        """T330: hoechstens CRAB_TURN je Sekunde - beim Jagen, Angreifen und benommen zum naechsten Spieler, sonst dahin, wohin der Schritt sie drehte."""
+        for c in crabs:
+            if c.state == "dead":
+                continue
+            want = c.yaw
+            if players and (c.state in ("chase", "stun") or c.atk):
+                p = min(players, key=lambda q: _dist(q["x"], q["z"], c.x, c.z))
+                want = math.atan2(p["z"] - c.z, p["x"] - c.x)
+            d = (want - c.face + math.pi) % math.tau - math.pi
+            c.yaw = c.face + max(-CRAB_TURN * dt, min(CRAB_TURN * dt, d))
 
     def _hold_off(self, c, dt, players, lights):
         """T358: ueberzaehlig - kein Angriff, aus dem Umkreis zurueckweichen, Blick zum Spieler. Der Zustand bleibt (er wartet im Rudel mit)."""
@@ -919,15 +961,18 @@ class CreatureSim:
         if c.atk:
             self._attack(c, dt, target, lights, events)
             return
+        lose, reach, revier = (C_LOSE, C_ATTACK_R, C_REVIER) if c.crab else (LOSE, ATTACK_R, REVIER_R)   # T330
+        chase_spd = C_SPEED if c.crab else (SPEED_CHASE_NIGHT if night else SPEED_CHASE_DAY)
+        walk_spd = C_WALK if c.crab else (SPEED_NIGHT if night else SPEED_DAY)
         chasing = c.state == "chase"
-        if dist < sight or (chasing and dist < LOSE):
+        if dist < sight or (chasing and dist < lose):
             c.state = "chase"
             ang = math.atan2(target["z"] - c.z, target["x"] - c.x)
             c.yaw = ang
-            spd = SPEED_CHASE_NIGHT if night else SPEED_CHASE_DAY
-            if self._flank(c, dt, target, spd, ATTACK_R, lights) or self._circle(c, dt, target, spd, ATTACK_R, lights):   # T313 / T311
+            spd = chase_spd
+            if self._flank(c, dt, target, spd, reach, lights) or self._circle(c, dt, target, spd, reach, lights):   # T313 / T311
                 pass
-            elif dist > ATTACK_R * 0.9:
+            elif dist > reach * 0.9:
                 arc = self._arc(c, dist)   # T311
                 for off in (0.0, 0.7, -0.7, 1.4, -1.4):
                     if c.walk(ang + arc + off, spd * dt, lights, (target["x"], target["z"])):
@@ -936,7 +981,7 @@ class CreatureSim:
                 c.atk, c.at = "windup", 0.0
             self._prov_seen(c, target)   # T224: sieht ihn - normale Verfolgung, merkt sich die Stelle
             return
-        if self._prov(c, dt, SPEED_CHASE_NIGHT if night else SPEED_CHASE_DAY, lights):
+        if self._prov(c, dt, chase_spd, lights):
             return
         chasing = c.state == "chase"
         if chasing:
@@ -951,9 +996,9 @@ class CreatureSim:
                 c.state = "patrol"
                 c.t = 2.0 + c.rng.random() * 3.0
                 offx, offz = c.x - c.hx, c.z - c.hz
-                c.yaw = math.atan2(-offz, -offx) if math.hypot(offx, offz) > REVIER_R * 0.8 else c.rng.random() * math.tau
+                c.yaw = math.atan2(-offz, -offx) if math.hypot(offx, offz) > revier * 0.8 else c.rng.random() * math.tau
         if c.state == "patrol":
-            if not c.walk(c.yaw, (SPEED_NIGHT if night else SPEED_DAY) * dt, lights):
+            if not c.walk(c.yaw, walk_spd * dt, lights):
                 c.yaw += 1.9
 
     def _runner(self, c, dt, target, dist, night, lights, events):
@@ -1246,12 +1291,15 @@ class CreatureSim:
         if c.atk == "windup":
             c.yaw = math.atan2(target["z"] - c.z, target["x"] - c.x)
             if c.at >= WINDUP_S:
-                if _dist(target["x"], target["z"], c.x, c.z) <= ATTACK_R * STRIKE_REACH and not in_light(target["x"], target["z"], lights) and not c.walled(target["x"], target["z"]):   # T223
+                reach = C_ATTACK_R if c.crab else ATTACK_R
+                # T330: die Zange greift nicht nach hinten. c.yaw ist hier schon zum Spieler gedreht; massgeblich ist der Blick vor dem Schritt (c.face)
+                grip = not c.crab or abs((math.atan2(target["z"] - c.z, target["x"] - c.x) - c.face + math.pi) % math.tau - math.pi) <= math.radians(CRAB_GRIP_DEG)
+                if grip and _dist(target["x"], target["z"], c.x, c.z) <= reach * STRIKE_REACH and not in_light(target["x"], target["z"], lights) and not c.walled(target["x"], target["z"]):   # T223
                     if shield_blocks(target, c.x, c.z):
                         events.append(("cblock", c.i, target["id"]))   # T149: geblockt, kein Schaden
                     else:
                         events.append(("cdamage", c.i, target["id"]))   # der getroffene Client zieht das Herz ab (Licht und Lebenspunkte kennt nur er)
-                c.atk, c.at, c.cd = "strike", 0.0, ATTACK_CD
+                c.atk, c.at, c.cd = "strike", 0.0, C_ATTACK_CD if c.crab else ATTACK_CD
         elif c.atk == "strike":
             if c.at >= STRIKE_S:
                 c.atk, c.at = "recover", 0.0
@@ -1327,8 +1375,21 @@ class CreatureSim:
             return {"ok": False, "reason": "nicht zu sehen"}   # T153: Wolf bei Tag
         if c.state == "retreat":
             return {"ok": False, "reason": RETREAT_MSG, "deflect": True}   # T201: zieht sich zurueck - kein Ziel
+        if c.crab and px is not None:   # T330: Panzer vorn (vor allem anderen: kein Schaden, keine Betaeubung)
+            a = face_angle(c, px, pz)
+            if a <= CRAB_ARMOR_DEG + 1e-4:
+                if c.state in ("rest", "patrol"):
+                    c.state = "chase"
+                if arrow:
+                    self._prov_set(c, float(px), float(pz))
+                return {"ok": False, "reason": ARMOR_MSG, "deflect": True}
+            if a >= 180.0 - CRAB_ARMOR_DEG - 1e-4:
+                dmg *= CRAB_BACK_X
         c.crowd, c.front = False, True   # T358: wer angegriffen wird, ist dran (er wehrt sich, ein anderer weicht)
+        yaw0 = c.yaw
         if arrow and c.sees(px, pz) and self._dodge_roll(c) and self._dodge_step(c, px, pz):
+            if c.crab:
+                c.yaw = yaw0   # T330: Seitschritt, kein Umdrehen
             return {"ok": True, "hp": c.hp, "killed": False, "dodged": True, "x": c.x, "z": c.z}   # T161: einem Pfeil ausgewichen
         throw = arrow and c.giant and c.atk != "throw" and TH_MIN < _dist(px, pz, c.x, c.z) <= TH_MAX and self.clock >= c.th_next - EPS
         if not arrow and c.runner and c.atk != "recover" and c.state != "stun" and c.rng.random() < R_DODGE:
@@ -1349,6 +1410,8 @@ class CreatureSim:
         ang = math.atan2(c.z - pz, c.x - px) if _dist(px, pz, c.x, c.z) > 0.01 else c.yaw + math.pi
         if knock and not c.guard and not c.giant:   # Pfeile stossen nicht zurueck; T153: der Riese wankt nicht
             c.walk(ang, KNOCKBACK / ie.speed_factor(c.isle), [])   # T306: Rueckstoss unabhaengig vom Inseltempo
+            if c.crab:
+                c.yaw = yaw0   # T330: der Stoss dreht sie nicht
         c.hp = round(c.hp, 2)   # T154: Kommazahlen (4,2 - 3) ohne Rundungsrest
         if c.state == "flee" or self._low(c):   # T312: flieht (weiter) - kein Betaeuben, kein Reiz, kein Gegenangriff
             if c.state != "flee":

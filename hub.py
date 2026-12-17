@@ -56,7 +56,7 @@ SIM_SPEED = float(os.environ.get("PW_SIM_SPEED", "1.0"))   # Pruefstand: Ponyzei
 CREATURE_TICK_S = 0.1      # T133: Kreaturen mit 10 Hz
 # T166: Beute je Art (gleiche Tabelle wie scripts/loot.gd), hoechstens LOOT_MAX liegend je Welt, Aufnehmen in LOOT_REACH m (mit Luft fuer Netzverzoegerung);
 # Raeucherwerk haelt Nachtkreaturen INCENSE_S s in INCENSE_R m fern.
-LOOT = {"": ("shadow_tooth", 1), "wolf": ("wolf_pelt", 1), "runner": ("stone_shard", 2), "guard": ("old_coin", 1), "giant": ("rock_heart", 1)}
+LOOT = {"": ("shadow_tooth", 1), "wolf": ("wolf_pelt", 1), "runner": ("stone_shard", 2), "guard": ("old_coin", 1), "giant": ("rock_heart", 1), "crab": ("armor_plate", 1)}
 LOOT_MAX = 20
 ORE_HARVESTS = 3     # T418 Teil B: Ernten je Erzader
 ORE_MAX_IDX = 64      # Hoehlen- und Aderkennung nach oben begrenzt (Muell wird abgewiesen)
