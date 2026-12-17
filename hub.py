@@ -56,7 +56,7 @@ SIM_SPEED = float(os.environ.get("PW_SIM_SPEED", "1.0"))   # Pruefstand: Ponyzei
 CREATURE_TICK_S = 0.1      # T133: Kreaturen mit 10 Hz
 # T166: Beute je Art (gleiche Tabelle wie scripts/loot.gd), hoechstens LOOT_MAX liegend je Welt, Aufnehmen in LOOT_REACH m (mit Luft fuer Netzverzoegerung);
 # Raeucherwerk haelt Nachtkreaturen INCENSE_S s in INCENSE_R m fern.
-LOOT = {"": ("shadow_tooth", 1), "wolf": ("wolf_pelt", 1), "runner": ("stone_shard", 2), "guard": ("old_coin", 1), "giant": ("rock_heart", 1), "crab": ("armor_plate", 1), "frostwolf": ("frost_pelt", 1), "alpha": ("frost_pelt", 1), "lizard": ("lizard_skin", 1), "eagle": ("feather", 1)}
+LOOT = {"": ("shadow_tooth", 1), "wolf": ("wolf_pelt", 1), "runner": ("stone_shard", 2), "guard": ("old_coin", 1), "giant": ("rock_heart", 1), "crab": ("armor_plate", 1), "frostwolf": ("frost_pelt", 1), "alpha": ("frost_pelt", 1), "lizard": ("lizard_skin", 1), "eagle": ("feather", 1), "ember": ("ember_stone", 1)}
 LOOT_MAX = 20
 ORE_HARVESTS = 3     # T418 Teil B: Ernten je Erzader
 ORE_MAX_IDX = 64      # Hoehlen- und Aderkennung nach oben begrenzt (Muell wird abgewiesen)
@@ -499,7 +499,7 @@ class Seg:
         here = [c for c in self.clients() if c.pos is not None]
         if not here:
             return
-        players = [{"id": c.id, "x": c.pos["x"], "z": c.pos["z"], "yaw": c.pos.get("yaw", 0.0), "sh": c.pos.get("sh", False), "dw": bool(c.pos.get("dw", False)), "boat": c.pos.get("st") == "boat", "glide": c.pos.get("st") == "glide", "alt": c.pos.get("al", 0.0), "roof": c.pos.get("rf", False)} for c in here]   # T332: das Boot schuetzt   # T153: dw = im tiefen Wasser
+        players = [{"id": c.id, "x": c.pos["x"], "z": c.pos["z"], "yaw": c.pos.get("yaw", 0.0), "sh": c.pos.get("sh", False), "dw": bool(c.pos.get("dw", False)), "boat": c.pos.get("st") == "boat", "glide": c.pos.get("st") == "glide", "alt": c.pos.get("al", 0.0), "roof": c.pos.get("rf", False), "wet": c.pos.get("wd", 0.0), "rain": c.pos.get("rn", False)} for c in here]   # T332: das Boot schuetzt   # T153: dw = im tiefen Wasser
         lights = [(c.pos["x"], c.pos["z"], c.pos.get("lr", 0.0)) for c in here if c.pos.get("lr", 0.0) > 0.0]
         repel = [(x, z, INCENSE_R) for x, z, t0 in self.incense.values() if now - t0 < INCENSE_S]   # T166: Raeucherwerk
         t0 = time.perf_counter()
@@ -518,6 +518,12 @@ class Seg:
             elif kind == "crock" and tgt is not None:   # T161: Felswurf des Riesen
                 tgt.send({"t": "cdamage", "i": i, "rock": True, "seg": seg_ij(self.key)})
                 self.w.vote_log("FELS %s von Riese %d (%s)" % (tgt.name, i, self.key))
+            elif kind == "cdied":   # T334: im Regen erloschen - tot wie erlegt, die Beute gehoert jedem
+                dead = self.creatures.list[i]
+                out = {"t": "chit", "ok": True, "i": i, "hp": 0, "killed": True, "by_id": 0, "x": round(dead.x, 2), "z": round(dead.z, 2), "seg": seg_ij(self.key)}
+                out["loot"] = self.drop_loot(i, dead.x, dead.z)
+                self.send_near(dead.x, dead.z, out)
+                self.announce_all(i)
             elif kind == "cblock" and tgt is not None:
                 self.w.vote_log("SCHILD %s blockt Kreatur %d (kein Schaden)" % (tgt.name, i))
         if entries:
@@ -1611,6 +1617,9 @@ class Handler(socketserver.StreamRequestHandler):
             pos["sh"] = sh
             al = msg.get("al", 0.0)
             pos["al"] = float(al) if isinstance(al, (int, float)) and not isinstance(al, bool) and 0.0 <= al <= 500.0 else 0.0   # T333: Hoehe ueber Grund
+            wd = msg.get("wd", 0.0)
+            pos["wd"] = float(wd) if isinstance(wd, (int, float)) and not isinstance(wd, bool) and 0.0 <= wd <= 500.0 else 0.0   # T334: Tauchtiefe
+            pos["rn"] = msg.get("rn") is True   # T334: es regnet
             pos["rf"] = msg.get("rf") is True   # T333: unter einem Dach
             pos["dw"] = msg.get("dw") is True   # T153: Spieler im tiefen Wasser (>= 1,5 m; der Hub kennt kein Gelaende): verwischt die Spur des Wolfs
             key = seg_key(msg.get("seg"), c.seg)   # T174/T188a: Segment des Spielers; Positionen sind lokal darin
