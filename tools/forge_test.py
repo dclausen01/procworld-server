@@ -46,12 +46,12 @@ def sim():
 
 
 res = {}
-for d in (4, 5):
+for d in (5, 6):   # T325: Stahlaxt 4 + Obsidianschneide 1
     s = sim()
     hp = s.list[0].hp
     r = s.hit(0, d, 0.5, 0.0)
     res[d] = (r["ok"], round(hp - s.list[0].hp, 1))
-check("2 Hieb: 4 kostet 4 Leben, 5 wird abgelehnt", res[4] == (True, 4.0) and res[5] == (False, 0.0), str(res))
+check("2 Hieb: 5 kostet 5 Leben, 6 wird abgelehnt", res[5] == (True, 5.0) and res[6] == (False, 0.0), str(res))
 res = {}
 for d in (5.0, 5.5):
     s = sim()

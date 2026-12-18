@@ -19,7 +19,8 @@ WINDUP_S, STRIKE_S, RECOVER_S = 0.5, 0.12, 0.25
 STUN_S, KNOCKBACK = 0.6, 1.5
 RESPAWN_S = float(os.environ.get("PW_RESPAWN", "300"))   # T242: Pruefstaende verkuerzen die Wiederkehr
 REACH_HIT = 2.6 + 1.5    # Spieler-Hieb: REACH des Clients + Schlupf fuer Netzverzoegerung und Bewegung
-MAX_DMG = 4
+MAX_DMG = 5
+BURN_S, BURN_DMG, SLOW_S, SLOW_X, PLATE_DEG = 2.0, 1, 3.0, 0.5, 5.0   # T325: Veredelungen (gleich scripts/veredelung.gd)
 GRID_N = 19              # 19 x 19 Zellen a 2 m: +-19 m um die Heimat
 GRID_CELL = 2.0
 MAX_CREATURES = 48       # T358: harte Grenze je Segment (gleich Creatures.SEG_MAX_CREATURES)
@@ -242,6 +243,7 @@ class Creature:
         if self.ember:
             self.isle = "heimat"
         self.rain_t = 0.0
+        self.burns, self.slow = [], 0.0   # T325: Nachbrennen [[Restzeit, Spieler]], Verlangsamung
         self.dragon = d.get("kind") == "dragon"   # T335
         self.ph_t = 0.0   # T335: Zeit in der laufenden Phase (Boden/Flug)
         self.beam = (0.0, 0.0, 0.0, 0.0)
@@ -453,6 +455,8 @@ class Creature:
 
     def walk(self, ang, dist, lights, goal=None, extra=0.0):
         dist *= ie.speed_factor(self.isle)   # T306: Tempo des Inseltyps (alle Gangarten)
+        if self.slow > 0.0:
+            dist *= SLOW_X   # T325: Frostsehne
         if goal is not None:
             ang = self.steer(ang, goal[0], goal[1])
         tx, tz = self.x + math.cos(ang) * dist, self.z + math.sin(ang) * dist
@@ -488,7 +492,12 @@ def shield_blocks(target, cx, cz):
     yaw = target.get("yaw", 0.0)
     fx, fz = -math.sin(yaw), -math.cos(yaw)   # Godot: Blick = -Z, um yaw gedreht
     cosang = (dx * fx + dz * fz) / d
-    return cosang >= math.cos(math.radians(SHIELD_LEVEL_DEG[target.get("sl", 0)]))
+    return cosang >= math.cos(math.radians(SHIELD_LEVEL_DEG[target.get("sl", 0)] + (PLATE_DEG if target.get("sp") else 0.0)))
+
+
+def fire_blocks(target, cx, cz):
+    """T325: Feuer haelt nur der Feuerschild (im selben Kegel)."""
+    return bool(target.get("fs")) and shield_blocks(target, cx, cz)
 
 
 def face_angle(c, x, z):
@@ -653,6 +662,7 @@ class CreatureSim:
         for c in crabs:
             c.face = c.yaw   # T330: Blick vor diesem Schritt (die Drehrate wird am Ende begrenzt)
         for c in self.list:
+            self._effects(c, dt, events)   # T325
             if c.dragon:   # T335: eigener Ablauf; tot bleibt tot
                 if c.state != "dead":
                     self._coop_scale(c, players)
@@ -1157,7 +1167,7 @@ class CreatureSim:
                     for q in players:
                         d = self._seg_dist(q["x"], q["z"], c.beam) - DR_BEAM_W / 2.0 if flying else _dist(q["x"], q["z"], c.x, c.z) - DR_FIRE_R
                         if d <= 0.0 and not c.walled(q["x"], q["z"]):
-                            events.append(("cdamage", c.i, q["id"]))
+                            events.append(("cblock" if fire_blocks(q, c.x, c.z) else "cdamage", c.i, q["id"]))
                     c.atk, c.at, c.cd = "strike", 0.0, DR_BEAM_CD if flying else DR_CD
             elif c.atk == "strike":
                 if c.at >= STRIKE_S:
@@ -1214,7 +1224,7 @@ class CreatureSim:
                 if c.at >= EM_WINDUP_S - EPS:
                     for q in near:
                         if _dist(q["x"], q["z"], c.x, c.z) <= EM_BURST_R and q.get("wet", 0.0) < EM_WET and not c.walled(q["x"], q["z"]):
-                            events.append(("cdamage", c.i, q["id"]))
+                            events.append(("cblock" if fire_blocks(q, c.x, c.z) else "cdamage", c.i, q["id"]))
                     c.atk, c.at, c.cd = "strike", 0.0, EM_CD
             elif c.atk == "strike":
                 if c.at >= STRIKE_S:
@@ -1752,6 +1762,46 @@ class CreatureSim:
                 return True
         return False
 
+    def _kill(self, c, px, pz):
+        """Kreatur c ist erlegt (Treffer oder Nachbrennen)."""
+        c.hp, c.state, c.atk, c.respawn = 0, "dead", "", RESPAWN_S
+        c.burns, c.slow = [], 0.0
+        if c.eagle or c.dragon:
+            c.alt = 0.0
+        if c.frost == "alpha":   # T331: das Rudel flieht
+            for o in self.list:
+                if o is not c and o.frost and o.pid == c.pid and o.state != "dead":
+                    self._start_flee(o, px, pz)
+                    o.flee, o.called = PACK_FLEE_S, False
+        return {"ok": True, "hp": 0, "killed": True, "x": c.x, "z": c.z, "hitters": sorted(c.hitters, key=str)}
+
+    def ignite(self, i, pid):
+        """T325: Glutklinge - der gelandete Hieb brennt nach (+1 nach 2 s)."""
+        self.list[i].burns.append([BURN_S, pid])
+
+    def chill(self, i):
+        """T325: Frostsehne - 3 s halbes Tempo."""
+        self.list[i].slow = SLOW_S
+
+    def _effects(self, c, dt, events):
+        c.slow = max(c.slow - dt, 0.0)
+        if not c.burns:
+            return
+        rest = []
+        for t, pid in c.burns:
+            if c.state == "dead":
+                return
+            if t - dt > EPS:
+                rest.append([t - dt, pid])
+                continue
+            c.hp = round(c.hp - BURN_DMG, 2)
+            c.hitters.add(pid)
+            if c.hp <= 0:
+                self._kill(c, c.x, c.z)
+            events.append(("cburn", c.i, pid))
+        if c.state != "dead":
+            c.burns = rest
+
     def _apply_hit(self, c, dmg, px, pz, knock, arrow=False, pid=None, blast=False):
         if c.state == "dead":
             return {"ok": False, "reason": "bereits tot", "dead": True}
@@ -1778,8 +1828,7 @@ class CreatureSim:
             if c.state not in ("chase", "fly"):
                 c.state, c.atk, c.ph_t, c.cd = "chase", "", 0.0, 2.0
             if c.hp <= 0:
-                c.hp, c.state, c.atk, c.alt = 0, "dead", "", 0.0
-                return {"ok": True, "hp": 0, "killed": True, "x": c.x, "z": c.z, "hitters": sorted(c.hitters, key=str)}
+                return self._kill(c, px, pz)
             return {"ok": True, "hp": c.hp, "killed": False, "x": c.x, "z": c.z}
         c.crowd, c.front = False, True   # T358: wer angegriffen wird, ist dran (er wehrt sich, ein anderer weicht)
         yaw0 = c.yaw
@@ -1801,15 +1850,7 @@ class CreatureSim:
         if pid is not None:
             c.hitters.add(pid)   # T314: beteiligt (mindestens ein gelandeter Treffer)
         if c.hp <= 0:
-            c.hp, c.state, c.atk, c.respawn = 0, "dead", "", RESPAWN_S
-            if c.eagle:
-                c.alt = 0.0
-            if c.frost == "alpha":   # T331: das Rudel flieht
-                for o in self.list:
-                    if o is not c and o.frost and o.pid == c.pid and o.state != "dead":
-                        self._start_flee(o, px, pz)
-                        o.flee, o.called = PACK_FLEE_S, False
-            return {"ok": True, "hp": 0, "killed": True, "x": c.x, "z": c.z, "hitters": sorted(c.hitters, key=str)}
+            return self._kill(c, px, pz)
         if c.eagle:   # T333: keine Betaeubung, kein Rueckstoss; ein Pfeil reizt ihn
             if arrow:
                 c.dcd = 0.0
