@@ -72,8 +72,8 @@ G_GAP = 1.2              # zwei Waechter derselben Ruine beginnen ihre Schlaege 
 GRID_NG = 41             # Waechter: 41 x 41 Zellen a 2 m (+-41 m), damit der 40-m-Umkreis begehbar ist
 # T161: Ausweichen vor Pfeilen je Art (nur wer den Schuetzen sieht: nicht dormant/hidden/stun/tot, Steinlaeufer nicht in der Erholung, Schuetze in
 # Sichtweite oder schon in Verfolgung), Seitschritt DODGE_STEP m. PW_DODGE (Umgebung) skaliert alle Chancen (0 = aus, fuer Pruefstaende).
-ARROW_DODGE = {"": 0.25, "runner": 0.33, "guard": 0.25, "wolf": 0.45, "giant": 0.0, "crab": 0.25, "frostwolf": 0.33, "alpha": 0.33, "lizard": 0.25, "eagle": 0.25, "ember": 0.25}
-DODGE_SEE = {"": SIGHT_NIGHT, "runner": R_SIGHT_NIGHT, "guard": G_AGGRO_R, "wolf": W_SIGHT, "giant": GI_SCENT, "crab": 10.0, "frostwolf": 22.0, "alpha": 22.0, "lizard": 10.0, "eagle": 45.0, "ember": 12.0}
+ARROW_DODGE = {"": 0.25, "runner": 0.33, "guard": 0.25, "wolf": 0.45, "giant": 0.0, "crab": 0.25, "frostwolf": 0.33, "alpha": 0.33, "lizard": 0.25, "eagle": 0.25, "ember": 0.25, "dragon": 0.0}
+DODGE_SEE = {"": SIGHT_NIGHT, "runner": R_SIGHT_NIGHT, "guard": G_AGGRO_R, "wolf": W_SIGHT, "giant": GI_SCENT, "crab": 10.0, "frostwolf": 22.0, "alpha": 22.0, "lizard": 10.0, "eagle": 45.0, "ember": 12.0, "dragon": 60.0}
 DODGE_STEP = 0.8
 DODGE_SCALE = float(os.environ.get("PW_DODGE", "1"))
 # T161: Felswurf des Riesen (aus mehr als TH_MIN bis TH_MAX m getroffen): Ziel = Ort des Schuetzen, Einschlag nach TH_WARN_S auf alle naeher als TH_R,
@@ -155,6 +155,16 @@ AIR_MSG = "Zu hoch in der Luft"
 # T334: Glutgeist (gleich scripts/creatures.gd). Der Hub kennt weder Wasser noch Wetter: die Spieler melden ihre Tauchtiefe "wd" und ob es regnet "rn".
 # Keine Inselfaktoren (er lebt nur auf dem Vulkan, die Werte gelten so).
 EM_HP = 10
+# T335: Drache im Krater der Vulkaninsel; gleiche Zahlen wie scripts/creatures.gd
+DR_HP = 750
+DR_SPEED, DR_FLY_SPEED = 4.0, 14.0
+DR_GROUND_S, DR_FLY_S, DR_GROUND_LOW_S, DR_FLY_LOW_S, DR_LOW = 30.0, 20.0, 20.0, 15.0, 0.3
+DR_SIGHT, DR_LOSE, DR_REVIER = 60.0, 110.0, 60.0   # ab DR_SIGHT m um den Krater beginnt der Kampf; er verlaesst DR_REVIER nie
+DR_FIRE_R, DR_WINDUP_S, DR_CD = 9.0, 1.8, 5.0
+DR_BEAM_LEN, DR_BEAM_W, DR_BEAM_WINDUP_S, DR_BEAM_CD = 15.0, 2.0, 1.5, 5.0
+DR_ORBIT_R, DR_ALT, DR_CLIMB = 22.0, 14.0, 7.0
+DR_BODY = 2.0             # T335: Koerperradius (der Hieb trifft die Flanke, nicht die Mitte)
+DR_FLY_MSG = "Er fliegt - nur der Bogen trifft"
 EM_SPEED = 2.0
 EM_SIGHT, EM_LOSE, EM_REVIER, EM_STOP = 12.0, 22.0, 30.0, 3.0
 EM_BURST_R, EM_WINDUP_S, EM_CD, EM_WET, EM_RAIN_S = 4.0, 1.2, 3.0, 0.6, 20.0
@@ -232,6 +242,11 @@ class Creature:
         if self.ember:
             self.isle = "heimat"
         self.rain_t = 0.0
+        self.dragon = d.get("kind") == "dragon"   # T335
+        self.ph_t = 0.0   # T335: Zeit in der laufenden Phase (Boden/Flug)
+        self.beam = (0.0, 0.0, 0.0, 0.0)
+        if self.dragon:
+            self.isle = "heimat"   # die Werte gelten so (ohne Inselfaktoren)
         self.eagle = d.get("kind") == "eagle"   # T333
         self.orb = (d.get("yaw", 0.0) - math.pi / 2.0)
         self.alt, self.dcd = EA_MID if self.eagle else 0.0, 0.0
@@ -299,12 +314,12 @@ class Creature:
 
     def engaged(self):
         """T358: gleichzeitig aktiv = greift an oder jagt, ohne zu warten (wie T313: Wartende zaehlen nicht)."""
-        if self.eagle or self.crowd or self.state in ("dead", "hidden", "dormant", "stun"):
+        if self.eagle or self.dragon or self.crowd or self.state in ("dead", "hidden", "dormant", "stun"):
             return False
         return self.atk != "" or (self.state == "chase" and getattr(self, "role", "") != "wait")
 
     def kind(self):
-        return self.frost if self.frost else "runner" if self.runner else ("guard" if self.guard else ("wolf" if self.wolf else ("giant" if self.giant else ("crab" if self.crab else ("lizard" if self.lizard else ("eagle" if self.eagle else ("ember" if self.ember else "")))))))
+        return self.frost if self.frost else "runner" if self.runner else ("guard" if self.guard else ("wolf" if self.wolf else ("giant" if self.giant else ("crab" if self.crab else ("lizard" if self.lizard else ("eagle" if self.eagle else ("ember" if self.ember else ("dragon" if self.dragon else ""))))))))
 
     def sees(self, px, pz):
         """T161: sieht die Kreatur den Schuetzen an (px, pz)?"""
@@ -333,6 +348,8 @@ class Creature:
             base = E_HP
         elif self.ember:
             base = EM_HP
+        elif self.dragon:
+            return round(DR_HP * coop_factor(self.coop_n), 1)   # T335: ohne Variante
         else:
             base = HP
         return round(base * ie.hp_factor(self.isle, VAR_HP[self.var]) * coop_factor(self.coop_n), 1)   # T154: Variante; T306: Insel (gedeckelt); T314: Koop
@@ -341,6 +358,8 @@ class Creature:
         e = [self.i, round(self.x, 2), round(self.z, 2), round(self.yaw, 3), self.state, self.atk, round(self.hp, 2)]
         if self.eagle:
             e += [round(self.alt, 2)]   # T333
+        elif self.dragon:
+            e += [round(self.alt, 2)] + [round(v, 2) for v in self.beam]   # T335: Hoehe, Feuerstrahl (ax, az, bx, bz)
         elif self.giant and self.atk == "throw":
             e += [round(self.thx, 2), round(self.thz, 2)]   # T161: Ziel des Felswurfs
         elif self.runner and self.atk in ("jump", "recover"):
@@ -634,6 +653,13 @@ class CreatureSim:
         for c in crabs:
             c.face = c.yaw   # T330: Blick vor diesem Schritt (die Drehrate wird am Ende begrenzt)
         for c in self.list:
+            if c.dragon:   # T335: eigener Ablauf; tot bleibt tot
+                if c.state != "dead":
+                    self._coop_scale(c, players)
+                    self._dragon(c, dt, players, events)
+                    if any(_dist(p["x"], p["z"], c.hx, c.hz) <= ACTIVE_R for p in players):
+                        shown.append(c)
+                continue
             if c.state == "dead":
                 c.respawn -= dt   # die Uhr laeuft auch ohne Spieler weiter
                 if c.respawn <= 0.0:
@@ -865,7 +891,7 @@ class CreatureSim:
     def _coop_scale(c, players):
         """T314: in der Begegnung (jagt, betaeubt, flieht, gereizt, Waechter-Rueckzug) Spieler im Umkreis COOP_R zaehlen; steigt n, steigt das Leben
         anteilig. Ruhig und ohne Reiz: zurueck auf 1 Spieler (anteilig), die Beteiligten vergessen."""
-        engaged = c.state in ("chase", "stun", "flee", "retreat") or c.prov is not None
+        engaged = c.state in ("chase", "fly", "stun", "flee", "retreat") or c.prov is not None
         if engaged:
             n = min(COOP_MAX, sum(1 for p in players if _dist(p["x"], p["z"], c.x, c.z) <= COOP_R))
             if n > c.coop_n:
@@ -874,7 +900,8 @@ class CreatureSim:
         elif c.state in CALM_STATES and c.coop_n > 1:
             c.hp = round(c.hp / coop_factor(c.coop_n), 2)
             c.coop_n = 1
-            c.hitters = set()
+            if not c.dragon:   # T335: wer den Drachen traf, bleibt beteiligt - der Kampf kann fortgesetzt werden
+                c.hitters = set()
 
     def pack_hit(self, c):
         """T313: der Angreifer wurde getroffen - beim naechsten Takt rueckt der Naechste nach."""
@@ -1091,6 +1118,84 @@ class CreatureSim:
         if c.state == "patrol":
             if not c.walk(c.yaw, walk_spd * dt, lights):
                 c.yaw += 1.9
+
+    def _dragon(self, c, dt, players, events):
+        """T335: Boden 30 s (laeuft heran, Feuerschlag 9 m) -> Flug 20 s (kreist, Feuerstrahl in Linie) -> Landung; unter 30 % 20 / 15 s.
+        Wie Creatures._dragon_step. Das Schild hilft nicht; Module dazwischen decken."""
+        near = [p for p in players if _dist(p["x"], p["z"], c.hx, c.hz) <= DR_LOSE]
+        fighting = c.state in ("chase", "fly")
+        if not fighting:
+            if any(_dist(p["x"], p["z"], c.hx, c.hz) <= DR_SIGHT for p in near):
+                c.state, c.atk, c.ph_t, c.cd = "chase", "", 0.0, 2.0
+            else:
+                c.alt = max(c.alt - DR_CLIMB * dt, 0.0)
+                self._dragon_move(c, c.hx, c.hz, DR_SPEED * dt)
+                return
+        if not near:   # alle fort (z. B. mit dem Boot): zurueck in den Krater, das Leben bleibt
+            c.state, c.atk, c.ph_t = "rest", "", 0.0
+            return
+        p = min(near, key=lambda q: _dist(q["x"], q["z"], c.x, c.z))
+        dist = _dist(p["x"], p["z"], c.x, c.z)
+        low = c.hp < DR_LOW * c.max_hp()
+        flying = c.state == "fly"
+        c.ph_t += dt
+        c.cd = max(c.cd - dt, 0.0)
+        dur = (DR_FLY_LOW_S if low else DR_FLY_S) if flying else (DR_GROUND_LOW_S if low else DR_GROUND_S)
+        if c.ph_t >= dur - EPS:
+            c.state, c.atk, c.ph_t, c.cd = ("chase" if flying else "fly"), "", 0.0, 2.0
+            return
+        if flying:
+            c.alt = min(c.alt + DR_CLIMB * dt, DR_ALT)
+            ang = math.atan2(c.z - c.hz, c.x - c.hx) + DR_FLY_SPEED * dt / DR_ORBIT_R
+            self._dragon_move(c, c.hx + math.cos(ang) * DR_ORBIT_R, c.hz + math.sin(ang) * DR_ORBIT_R, DR_FLY_SPEED * dt)
+        else:
+            c.alt = max(c.alt - DR_CLIMB * dt, 0.0)
+        if c.atk:
+            c.at += dt
+            if c.atk == "windup":
+                if c.at >= (DR_BEAM_WINDUP_S if flying else DR_WINDUP_S) - EPS:
+                    for q in players:
+                        d = self._seg_dist(q["x"], q["z"], c.beam) - DR_BEAM_W / 2.0 if flying else _dist(q["x"], q["z"], c.x, c.z) - DR_FIRE_R
+                        if d <= 0.0 and not c.walled(q["x"], q["z"]):
+                            events.append(("cdamage", c.i, q["id"]))
+                    c.atk, c.at, c.cd = "strike", 0.0, DR_BEAM_CD if flying else DR_CD
+            elif c.atk == "strike":
+                if c.at >= STRIKE_S:
+                    c.atk, c.at = "recover", 0.0
+            elif c.at >= RECOVER_S:
+                c.atk, c.at = "", 0.0
+            return
+        c.yaw = math.atan2(p["z"] - c.z, p["x"] - c.x)
+        if flying:
+            if c.cd <= 0.0 and c.alt >= DR_ALT - EPS:
+                ux, uz = math.cos(c.yaw), math.sin(c.yaw)
+                h = DR_BEAM_LEN / 2.0
+                c.beam = (p["x"] - ux * h, p["z"] - uz * h, p["x"] + ux * h, p["z"] + uz * h)
+                c.atk, c.at = "windup", 0.0
+        elif c.alt <= EPS:
+            if dist > DR_FIRE_R - 2.0:
+                self._dragon_move(c, p["x"], p["z"], min(DR_SPEED * dt, dist - (DR_FIRE_R - 2.0)))
+            if dist <= DR_FIRE_R - 1.0 and c.cd <= 0.0:
+                c.atk, c.at = "windup", 0.0
+
+    @staticmethod
+    def _dragon_move(c, tx, tz, step):
+        """T335: hin zu (tx, tz), nie weiter als DR_REVIER vom Krater."""
+        d = _dist(c.x, c.z, tx, tz)
+        if d > 1e-6 and step > 0.0:
+            k = min(step / d, 1.0)
+            c.x, c.z = c.x + (tx - c.x) * k, c.z + (tz - c.z) * k
+        r = _dist(c.x, c.z, c.hx, c.hz)
+        if r > DR_REVIER:
+            c.x, c.z = c.hx + (c.x - c.hx) / r * DR_REVIER, c.hz + (c.z - c.hz) / r * DR_REVIER
+
+    @staticmethod
+    def _seg_dist(x, z, beam):
+        ax, az, bx, bz = beam
+        vx, vz = bx - ax, bz - az
+        n = vx * vx + vz * vz
+        t = max(0.0, min(1.0, ((x - ax) * vx + (z - az) * vz) / n)) if n > 0 else 0.0
+        return math.hypot(x - ax - vx * t, z - az - vz * t)
 
     def _ember(self, c, dt, near, events):
         """T334: Glutgeist; wie Creatures._ember_step. Der Feuerstoss trifft JEDEN im Umkreis (ausser im Wasser), das Schild hilft nicht."""
@@ -1610,7 +1715,7 @@ class CreatureSim:
         c = self.list[i]
         if c.state == "dead":
             return {"ok": False, "reason": "bereits tot", "dead": True}
-        if px is None or _dist(px, pz, c.x, c.z) > REACH_HIT:
+        if px is None or _dist(px, pz, c.x, c.z) > REACH_HIT + (DR_BODY if c.dragon else 0.0):
             return {"ok": False, "reason": "zu weit weg (%.1f m, hoechstens %.1f)" % (_dist(px, pz, c.x, c.z) if px is not None else -1, REACH_HIT)}
         if c.eagle and c.atk != "ground" and c.alt > EA_AXE_ALT:
             return {"ok": False, "reason": AIR_MSG}   # T333: in der Luft zaehlt kein Hieb
@@ -1664,6 +1769,18 @@ class CreatureSim:
                 return {"ok": False, "reason": ARMOR_MSG, "deflect": True}
             if a >= 180.0 - CRAB_ARMOR_DEG - 1e-4:
                 dmg *= CRAB_BACK_X
+        if c.dragon:   # T335: keine Betaeubung, kein Rueckstoss; im Flug trifft nur der Bogen; tot bleibt tot
+            if c.state == "fly" and not arrow:
+                return {"ok": False, "reason": DR_FLY_MSG, "deflect": True}
+            c.hp = round(c.hp - dmg, 2)
+            if pid is not None:
+                c.hitters.add(pid)
+            if c.state not in ("chase", "fly"):
+                c.state, c.atk, c.ph_t, c.cd = "chase", "", 0.0, 2.0
+            if c.hp <= 0:
+                c.hp, c.state, c.atk, c.alt = 0, "dead", "", 0.0
+                return {"ok": True, "hp": 0, "killed": True, "x": c.x, "z": c.z, "hitters": sorted(c.hitters, key=str)}
+            return {"ok": True, "hp": c.hp, "killed": False, "x": c.x, "z": c.z}
         c.crowd, c.front = False, True   # T358: wer angegriffen wird, ist dran (er wehrt sich, ein anderer weicht)
         yaw0 = c.yaw
         if arrow and not blast and c.sees(px, pz) and self._dodge_roll(c) and self._dodge_step(c, px, pz):
