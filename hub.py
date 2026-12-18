@@ -357,10 +357,10 @@ class Seg:
         if self.creatures is not None and 0 <= i < len(self.creatures.list):
             self.broadcast({"t": "creatures", "list": [self.creatures.list[i].entry()]})
 
-    def send_near(self, x, z, msg):
+    def send_near(self, x, z, msg, skip=None):
         msg["seg"] = seg_ij(self.key)
         for c in self.clients():
-            if c.pos is not None and math.hypot(c.pos["x"] - x, c.pos["z"] - z) <= self.NEAR_R:
+            if c is not skip and c.pos is not None and math.hypot(c.pos["x"] - x, c.pos["z"] - z) <= self.NEAR_R:
                 c.send(msg)
 
     def drop_loot(self, i, x, z, owner=None):
@@ -1657,6 +1657,8 @@ class Handler(socketserver.StreamRequestHandler):
             self.guard_wake(c, msg)
         elif t == "arrow":
             self.arrow(c, msg)
+        elif t == "blast":
+            self.blast(c, msg)
         elif t == "loot_take":
             self.loot_take(c, msg)
         elif t == "ore_mine":
@@ -1819,6 +1821,34 @@ class Handler(socketserver.StreamRequestHandler):
             if res["killed"]:
                 sg.announce_all(msg["i"])   # T242: auch die Fernen erfahren den Tod (chit geht nur an NEAR_R)
             w.dirty = True   # T188a: Lebenspunkte gehoeren in den Stand (geschrieben mit dem naechsten Speichern)
+
+    def blast(self, c, msg):
+        """T241: Explosion eines Explosivpfeils. Der Schuetze nennt Einschlag und gedeckte Ziele (Module), der Hub prueft Abstand und zieht Leben ab.
+        Schaden nur an Kreaturen; die anderen in der Naehe sehen die Explosion."""
+        x, y, z, ids = msg.get("x"), msg.get("y"), msg.get("z"), msg.get("ids")
+        if not all(type(v) in (int, float) and math.isfinite(v) for v in (x, y, z)) or not isinstance(ids, list) or len(ids) > 64 or c.pos is None:
+            return
+        now = time.time()
+        if now - getattr(c, "blast_t", 0.0) < 0.5 or math.hypot(x - c.pos["x"], z - c.pos["z"]) > creature_sim.ARROW_MAX_R:
+            return
+        c.blast_t = now
+        w = c.world
+        with w.lock:
+            sg = w.seg_of(c)
+            sg.send_near(x, z, {"t": "blast", "by_id": c.id, "x": round(x, 2), "y": round(y, 2), "z": round(z, 2)}, skip=c)
+            if sg.creatures is None:
+                return
+            for i in sorted({i for i in ids if type(i) is int}):
+                res = sg.creatures.blast_hit(i, x, z, pid=c.id)
+                if not res["ok"]:
+                    continue
+                out = {"t": "chit", "ok": True, "arrow": True, "i": i, "hp": res["hp"], "killed": res["killed"], "dodged": False, "by_id": c.id, "x": round(res["x"], 2), "z": round(res["z"], 2)}
+                if res["killed"]:
+                    sg.drop_loot_all(i, res, out)
+                sg.send_near(res["x"], res["z"], out)
+                if res["killed"]:
+                    sg.announce_all(i)
+                w.dirty = True
 
     def loot_take(self, c, msg):
         """T166: Beute aufnehmen. Nur einer bekommt sie: Antwort an den Nehmenden (ok + item/n oder "schon genommen"), Wegfall an alle in der Naehe."""
