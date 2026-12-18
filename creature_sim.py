@@ -65,6 +65,7 @@ GI_TRIGGER, GI_SLAM_R, GI_DAMAGE, GI_WARN_S, GI_RECOVER_S, GI_CD = 4.0, 6.0, 3, 
 VAR_HP = (0.7, 1.0, 1.4, 2.0)
 # T152: Pfeile. Der Schuetze entscheidet ueber den Treffer; der Hub prueft nur Plausibilitaet (Abstand, Schaden in 0,5-Schritten) und fuehrt die Lebenspunkte.
 ARROW_MAX_DMG = 5.0
+EXPL_R, EXPL_DMG, EXPL_SLACK = 3.0, 4.0, 1.5   # T241: Explosivpfeil (Slack: Koerperradius und Netzverzoegerung)
 ARROW_MAX_R = 90.0       # Abstand Schuetze -> Kreatur (Reichweite bei 45 Grad ~70 m, mit Luft fuer Netzverzoegerung)
 EPS = 1e-6               # Rundung beim Aufsummieren von dt (9 x 0,1 < 0,9)
 G_GAP = 1.2              # zwei Waechter derselben Ruine beginnen ihre Schlaege mindestens so weit auseinander
@@ -1591,6 +1592,15 @@ class CreatureSim:
             dmg *= ie.STONE_ARROW   # T306: Steinhaut - Pfeile halber Schaden (die Axt voll)
         return self._apply_hit(c, dmg, px, pz, knock=False, arrow=True, pid=pid)
 
+    def blast_hit(self, i, x, z, pid=None):
+        """T241: Explosivpfeil: EXPL_DMG an Kreatur i, wenn sie nah genug am Einschlag (x, z) steht. Sie sucht danach an der Einschlagstelle."""
+        if type(i) is not int or not 0 <= i < len(self.list):
+            return {"ok": False, "reason": "unbekannte Kreatur"}
+        c = self.list[i]
+        if _dist(x, z, c.x, c.z) > EXPL_R + EXPL_SLACK:
+            return {"ok": False, "reason": "ausserhalb der Explosion"}
+        return self._apply_hit(c, EXPL_DMG, x, z, knock=False, arrow=True, pid=pid, blast=True)
+
     def hit(self, i, dmg, px, pz, pid=None):
         """Treffer eines Spielers (px, pz = seine zuletzt gemeldete Position). {ok, reason, hp, killed, x, z}."""
         if not isinstance(i, int) or isinstance(i, bool) or not 0 <= i < len(self.list):
@@ -1637,7 +1647,7 @@ class CreatureSim:
                 return True
         return False
 
-    def _apply_hit(self, c, dmg, px, pz, knock, arrow=False, pid=None):
+    def _apply_hit(self, c, dmg, px, pz, knock, arrow=False, pid=None, blast=False):
         if c.state == "dead":
             return {"ok": False, "reason": "bereits tot", "dead": True}
         if c.state == "hidden":
@@ -1656,11 +1666,11 @@ class CreatureSim:
                 dmg *= CRAB_BACK_X
         c.crowd, c.front = False, True   # T358: wer angegriffen wird, ist dran (er wehrt sich, ein anderer weicht)
         yaw0 = c.yaw
-        if arrow and c.sees(px, pz) and self._dodge_roll(c) and self._dodge_step(c, px, pz):
+        if arrow and not blast and c.sees(px, pz) and self._dodge_roll(c) and self._dodge_step(c, px, pz):
             if c.crab:
                 c.yaw = yaw0   # T330: Seitschritt, kein Umdrehen
             return {"ok": True, "hp": c.hp, "killed": False, "dodged": True, "x": c.x, "z": c.z}   # T161: einem Pfeil ausgewichen
-        throw = arrow and c.giant and c.atk != "throw" and TH_MIN < _dist(px, pz, c.x, c.z) <= TH_MAX and self.clock >= c.th_next - EPS
+        throw = arrow and not blast and c.giant and c.atk != "throw" and TH_MIN < _dist(px, pz, c.x, c.z) <= TH_MAX and self.clock >= c.th_next - EPS
         if not arrow and c.runner and c.atk != "recover" and c.state != "stun" and c.rng.random() < R_DODGE:
             return {"ok": True, "hp": c.hp, "killed": False, "dodged": True, "x": c.x, "z": c.z}   # T150: ausgewichen
         if c.guard:   # T151: ein Hieb weckt die ganze Gruppe; Stein: kein Rueckstoss
