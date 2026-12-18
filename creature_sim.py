@@ -19,7 +19,7 @@ WINDUP_S, STRIKE_S, RECOVER_S = 0.5, 0.12, 0.25
 STUN_S, KNOCKBACK = 0.6, 1.5
 RESPAWN_S = float(os.environ.get("PW_RESPAWN", "300"))   # T242: Pruefstaende verkuerzen die Wiederkehr
 REACH_HIT = 2.6 + 1.5    # Spieler-Hieb: REACH des Clients + Schlupf fuer Netzverzoegerung und Bewegung
-MAX_DMG = 2
+MAX_DMG = 4
 GRID_N = 19              # 19 x 19 Zellen a 2 m: +-19 m um die Heimat
 GRID_CELL = 2.0
 MAX_CREATURES = 48       # T358: harte Grenze je Segment (gleich Creatures.SEG_MAX_CREATURES)
@@ -64,7 +64,7 @@ GI_TRIGGER, GI_SLAM_R, GI_DAMAGE, GI_WARN_S, GI_RECOVER_S, GI_CD = 4.0, 6.0, 3, 
 # T154: Farbvarianten A..D (Index 0..3): Faktor auf die Leben (Schaden rechnet der getroffene Client)
 VAR_HP = (0.7, 1.0, 1.4, 2.0)
 # T152: Pfeile. Der Schuetze entscheidet ueber den Treffer; der Hub prueft nur Plausibilitaet (Abstand, Schaden in 0,5-Schritten) und fuehrt die Lebenspunkte.
-ARROW_MAX_DMG = 3.0
+ARROW_MAX_DMG = 5.0
 ARROW_MAX_R = 90.0       # Abstand Schuetze -> Kreatur (Reichweite bei 45 Grad ~70 m, mit Luft fuer Netzverzoegerung)
 EPS = 1e-6               # Rundung beim Aufsummieren von dt (9 x 0,1 < 0,9)
 G_GAP = 1.2              # zwei Waechter derselben Ruine beginnen ihre Schlaege mindestens so weit auseinander
@@ -454,6 +454,7 @@ class Creature:
 
 
 SHIELD_HALF_DEG = 15.0   # T149: Schild blockt nur den Kegel von vorn (halber Winkel)
+SHIELD_LEVEL_DEG = (15.0, 20.0, 25.0)   # T239: Schild Stufe 0 / Eisen / Stahl (wie HandTool.UPGRADES)
 
 
 def shield_blocks(target, cx, cz):
@@ -467,7 +468,7 @@ def shield_blocks(target, cx, cz):
     yaw = target.get("yaw", 0.0)
     fx, fz = -math.sin(yaw), -math.cos(yaw)   # Godot: Blick = -Z, um yaw gedreht
     cosang = (dx * fx + dz * fz) / d
-    return cosang >= math.cos(math.radians(SHIELD_HALF_DEG))
+    return cosang >= math.cos(math.radians(SHIELD_LEVEL_DEG[target.get("sl", 0)]))
 
 
 def face_angle(c, x, z):

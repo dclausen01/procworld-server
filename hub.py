@@ -499,7 +499,7 @@ class Seg:
         here = [c for c in self.clients() if c.pos is not None]
         if not here:
             return
-        players = [{"id": c.id, "x": c.pos["x"], "z": c.pos["z"], "yaw": c.pos.get("yaw", 0.0), "sh": c.pos.get("sh", False), "dw": bool(c.pos.get("dw", False)), "boat": c.pos.get("st") == "boat", "glide": c.pos.get("st") == "glide", "alt": c.pos.get("al", 0.0), "roof": c.pos.get("rf", False), "wet": c.pos.get("wd", 0.0), "rain": c.pos.get("rn", False)} for c in here]   # T332: das Boot schuetzt   # T153: dw = im tiefen Wasser
+        players = [{"id": c.id, "x": c.pos["x"], "z": c.pos["z"], "yaw": c.pos.get("yaw", 0.0), "sh": c.pos.get("sh", False), "sl": c.pos.get("sl", 0), "dw": bool(c.pos.get("dw", False)), "boat": c.pos.get("st") == "boat", "glide": c.pos.get("st") == "glide", "alt": c.pos.get("al", 0.0), "roof": c.pos.get("rf", False), "wet": c.pos.get("wd", 0.0), "rain": c.pos.get("rn", False)} for c in here]   # T332: das Boot schuetzt   # T153: dw = im tiefen Wasser
         lights = [(c.pos["x"], c.pos["z"], c.pos.get("lr", 0.0)) for c in here if c.pos.get("lr", 0.0) > 0.0]
         repel = [(x, z, INCENSE_R) for x, z, t0 in self.incense.values() if now - t0 < INCENSE_S]   # T166: Raeucherwerk
         t0 = time.perf_counter()
@@ -1615,6 +1615,8 @@ class Handler(socketserver.StreamRequestHandler):
             pos["lr"] = float(lr) if isinstance(lr, (int, float)) and not isinstance(lr, bool) and 0.0 <= lr <= 12.0 else 0.0
             sh = msg.get("sh") is True   # T149: Schild oben (nur der Zustand; die Entscheidung trifft der Hub)
             pos["sh"] = sh
+            sl = msg.get("sl", 0)   # T239: Stufe des Schilds (Kegelbreite)
+            pos["sl"] = sl if type(sl) is int and 0 <= sl <= 2 else 0
             al = msg.get("al", 0.0)
             pos["al"] = float(al) if isinstance(al, (int, float)) and not isinstance(al, bool) and 0.0 <= al <= 500.0 else 0.0   # T333: Hoehe ueber Grund
             wd = msg.get("wd", 0.0)
