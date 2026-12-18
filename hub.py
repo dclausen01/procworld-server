@@ -194,6 +194,22 @@ def skeleton(seed, gen):
             "funde": [], "quest": {}}
 
 
+MARKS_MAX, MARK_NAME_MAX = 20, 16   # T367: geteilte Kartenmarkierungen (gleich scripts/map_marks.gd)
+
+
+def clean_marks(raw):
+    """T367: nur wohlgeformte Eintraege [seg_i, seg_j, x, z, symbol, name]; Namen ohne Steuerzeichen, gekuerzt."""
+    out = []
+    for e in raw if isinstance(raw, list) else []:
+        if len(out) >= MARKS_MAX:
+            break
+        if not (isinstance(e, list) and len(e) == 6 and all(type(v) in (int, float) and v == v and abs(v) < 1e7 for v in e[:5]) and isinstance(e[5], str)):
+            continue
+        name = "".join(ch for ch in e[5] if ch.isprintable()).strip()[:MARK_NAME_MAX]
+        out.append([int(e[0]), int(e[1]), float(e[2]), float(e[3]), max(0, min(3, int(e[4]))), name])
+    return out
+
+
 def seg_key(v, default=HOME):
     """T188a: [i, j] -> "i_j" (wie Segments.key_of im Spiel). None -> default (aeltere Clients: Heimat). Ungueltig -> ValueError."""
     if v is None:
@@ -1324,6 +1340,7 @@ class Client:
         self.color = ""
         self.trade = None            # T420: laufende Handelssitzung
         self.pos = None              # letzte Position (dict), lokal im Segment `seg`
+        self.marks = []              # T367: geteilte Kartenmarkierungen (nur solange verbunden)
         self.seg = HOME              # T188a: Segment, in dem der Spieler gerade ist
         self.pos_sent = True
         self.pos_t = 0.0             # T134: Zeit der letzten Position (Tempo)
@@ -1555,7 +1572,8 @@ class Handler(socketserver.StreamRequestHandler):
             w.clients[c.id] = c
             sg = w.seg(c.seg)   # T188a: Module, Kreaturen, Ponys und Beute des Segments, in dem der Client steht
             c.send(dict(sg.state_msg("welcome"), id=c.id, name=name, by=by, color=c.color, seed=w.state["seed"], gen=w.state["gen"],
-                        time=w.game_time(), hps=HOURS_PER_SECOND, players=others, hub=HUB_VERSION))   # T133/T134: creatures/ponies None = Client schickt init
+                        time=w.game_time(), hps=HOURS_PER_SECOND, players=others, hub=HUB_VERSION,
+                        marks=[{"id": o.id, "list": o.marks} for o in w.clients.values() if o is not c and o.marks]))   # T367   # T133/T134: creatures/ponies None = Client schickt init
             w.broadcast({"t": "players", "event": "join", "player": c.info(), "players": w.roster()}, skip=c)
             sys.stderr.write("%s %s: %s (id %d) beigetreten\n" % (time.strftime("%H:%M:%S"), w.name, name, c.id))
             sys.stderr.flush()
@@ -1653,6 +1671,10 @@ class Handler(socketserver.StreamRequestHandler):
                 return
             with w.lock:
                 w.broadcast({"t": "chat", "id": c.id, "name": c.name, "text": text, "time": int(time.time())})
+        elif t == "marks":   # T367: nur weiterreichen, nichts speichern
+            with w.lock:
+                c.marks = clean_marks(msg.get("list"))
+                w.broadcast({"t": "marks", "id": c.id, "list": c.marks}, skip=c)
         elif t == "meal":
             self.meal(c, msg)
         elif t == "world_request":
