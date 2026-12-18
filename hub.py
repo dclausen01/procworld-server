@@ -499,7 +499,7 @@ class Seg:
         here = [c for c in self.clients() if c.pos is not None]
         if not here:
             return
-        players = [{"id": c.id, "x": c.pos["x"], "z": c.pos["z"], "yaw": c.pos.get("yaw", 0.0), "sh": c.pos.get("sh", False), "sl": c.pos.get("sl", 0), "dw": bool(c.pos.get("dw", False)), "boat": c.pos.get("st") == "boat", "glide": c.pos.get("st") == "glide", "alt": c.pos.get("al", 0.0), "roof": c.pos.get("rf", False), "wet": c.pos.get("wd", 0.0), "rain": c.pos.get("rn", False)} for c in here]   # T332: das Boot schuetzt   # T153: dw = im tiefen Wasser
+        players = [{"id": c.id, "x": c.pos["x"], "z": c.pos["z"], "yaw": c.pos.get("yaw", 0.0), "sh": c.pos.get("sh", False), "sl": c.pos.get("sl", 0), "sp": c.pos.get("sp", False), "fs": c.pos.get("fs", False), "dw": bool(c.pos.get("dw", False)), "boat": c.pos.get("st") == "boat", "glide": c.pos.get("st") == "glide", "alt": c.pos.get("al", 0.0), "roof": c.pos.get("rf", False), "wet": c.pos.get("wd", 0.0), "rain": c.pos.get("rn", False)} for c in here]   # T332: das Boot schuetzt   # T153: dw = im tiefen Wasser
         lights = [(c.pos["x"], c.pos["z"], c.pos.get("lr", 0.0)) for c in here if c.pos.get("lr", 0.0) > 0.0]
         repel = [(x, z, INCENSE_R) for x, z, t0 in self.incense.values() if now - t0 < INCENSE_S]   # T166: Raeucherwerk
         t0 = time.perf_counter()
@@ -524,6 +524,16 @@ class Seg:
                 out["loot"] = self.drop_loot(i, dead.x, dead.z)
                 self.send_near(dead.x, dead.z, out)
                 self.announce_all(i)
+            elif kind == "cburn":   # T325: Nachbrennen wie ein Treffer melden
+                cr = self.creatures.list[i]
+                dead = cr.state == "dead"
+                out = {"t": "chit", "ok": True, "i": i, "hp": cr.hp, "killed": dead, "by_id": pid, "x": round(cr.x, 2), "z": round(cr.z, 2), "seg": seg_ij(self.key)}
+                if dead:
+                    self.drop_loot_all(i, {"x": cr.x, "z": cr.z, "hitters": sorted(cr.hitters, key=str)}, out)
+                self.send_near(cr.x, cr.z, out)
+                if dead:
+                    self.announce_all(i)
+                self.w.dirty = True
             elif kind == "cblock" and tgt is not None:
                 self.w.vote_log("SCHILD %s blockt Kreatur %d (kein Schaden)" % (tgt.name, i))
         if entries:
@@ -1617,6 +1627,8 @@ class Handler(socketserver.StreamRequestHandler):
             pos["sh"] = sh
             sl = msg.get("sl", 0)   # T239: Stufe des Schilds (Kegelbreite)
             pos["sl"] = sl if type(sl) is int and 0 <= sl <= 2 else 0
+            pos["sp"] = msg.get("sp") is True   # T325: Panzerplatte (+5 Grad)
+            pos["fs"] = msg.get("fs") is True   # T325: Feuerschild
             al = msg.get("al", 0.0)
             pos["al"] = float(al) if isinstance(al, (int, float)) and not isinstance(al, bool) and 0.0 <= al <= 500.0 else 0.0   # T333: Hoehe ueber Grund
             wd = msg.get("wd", 0.0)
@@ -1807,6 +1819,8 @@ class Handler(socketserver.StreamRequestHandler):
             px = c.pos["x"] if c.pos else None
             pz = c.pos["z"] if c.pos else None
             res = sg.creatures.arrow_hit(msg.get("i"), msg.get("dmg"), px, pz, pid=c.id)
+            if res["ok"] and msg.get("slow") is True and not res["killed"] and not res.get("dodged"):
+                sg.creatures.chill(msg["i"])   # T325
             if not res["ok"]:
                 if res.get("dead"):   # T242: der Schuetze haelt das Tier fuer lebendig - Antwort mit dead, Stand nachschicken, Logzeile
                     sys.stderr.write("%s %s: Treffer von %s auf totes Tier %s abgelehnt (0 Schaden)\n" % (time.strftime("%H:%M:%S"), w.name, c.name, msg.get("i")))
@@ -2012,6 +2026,8 @@ class Handler(socketserver.StreamRequestHandler):
             px = c.pos["x"] if c.pos else None
             pz = c.pos["z"] if c.pos else None
             res = sg.creatures.hit(msg.get("i"), msg.get("dmg"), px, pz, pid=c.id)
+            if res["ok"] and msg.get("burn") is True and not res["killed"] and not res.get("dodged"):
+                sg.creatures.ignite(msg["i"], c.id)   # T325
             if not res["ok"]:
                 if res.get("dead"):   # T242: der Schuetze haelt das Tier fuer lebendig - Antwort mit dead, Stand nachschicken, Logzeile
                     sys.stderr.write("%s %s: Treffer von %s auf totes Tier %s abgelehnt (0 Schaden)\n" % (time.strftime("%H:%M:%S"), w.name, c.name, msg.get("i")))
