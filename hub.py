@@ -33,6 +33,11 @@ from pathlib import Path
 import server as stage1   # atomic_write, load_env, tailscale_ip, HISTORY_MAX (gleiche Ablage wie Stufe 1)
 
 HUB_VERSION = "1.0.0"
+# T477 PvP: Treffer zaehlt nur, wenn BEIDE Spieler PvP an haben. Der Hub entscheidet (Segment, Abstand, Waende, Schonzeit); die Herzen fuehrt der Client.
+PVP_AXE_DY = 3.0                                   # Hieb: hoechstens so viel Hoehenunterschied (m); waagerecht gilt creature_sim.REACH_HIT
+PVP_GAP = {"axe": 0.4, "arrow": 0.25, "blast": 0.5}   # Mindestabstand zwischen zwei Treffern eines Angreifers (s)
+PVP_HURT_S = 1.0                                   # Schonzeit des Getroffenen (wie Vitals.INVULN_S im Client)
+PVP_DOWN_S, PVP_SAFE_S = 2.0, 3.0                  # bewusstlos, danach unverwundbar
 PROTOCOL = 1
 MAX_CHAT = 200
 MAX_LINE = 64 * 1024
@@ -1324,6 +1329,10 @@ class Client:
         self.color = ""
         self.trade = None            # T420: laufende Handelssitzung
         self.pos = None              # letzte Position (dict), lokal im Segment `seg`
+        self.pvp = False             # T477: Einwilligung; nur beide an -> Schaden
+        self.pvp_down_until = 0.0    # T477: bewusstlos (greift nicht an)
+        self.pvp_safe_until = 0.0    # T477: nimmt keinen Schaden
+        self.pvp_next = 0.0          # T477: fruehester naechster eigener Treffer
         self.seg = HOME              # T188a: Segment, in dem der Spieler gerade ist
         self.pos_sent = True
         self.pos_t = 0.0             # T134: Zeit der letzten Position (Tempo)
@@ -1332,7 +1341,7 @@ class Client:
         self.wt = None               # T232: Schreib-Thread erst nach der Anmeldung (vorher direkt senden: eine Verbindung = ein Thread)
 
     def info(self):
-        return {"id": self.id, "name": self.name, "color": self.color, "by": self.by, "seg": seg_ij(self.seg)}
+        return {"id": self.id, "name": self.name, "color": self.color, "by": self.by, "seg": seg_ij(self.seg), "pvp": self.pvp}
 
     def send(self, msg):
         if self.world is not None:
@@ -1555,7 +1564,7 @@ class Handler(socketserver.StreamRequestHandler):
             w.clients[c.id] = c
             sg = w.seg(c.seg)   # T188a: Module, Kreaturen, Ponys und Beute des Segments, in dem der Client steht
             c.send(dict(sg.state_msg("welcome"), id=c.id, name=name, by=by, color=c.color, seed=w.state["seed"], gen=w.state["gen"],
-                        time=w.game_time(), hps=HOURS_PER_SECOND, players=others, hub=HUB_VERSION))   # T133/T134: creatures/ponies None = Client schickt init
+                        time=w.game_time(), hps=HOURS_PER_SECOND, players=others, hub=HUB_VERSION, pvp=True))   # T133/T134: creatures/ponies None = Client schickt init
             w.broadcast({"t": "players", "event": "join", "player": c.info(), "players": w.roster()}, skip=c)
             sys.stderr.write("%s %s: %s (id %d) beigetreten\n" % (time.strftime("%H:%M:%S"), w.name, name, c.id))
             sys.stderr.flush()
@@ -1655,6 +1664,12 @@ class Handler(socketserver.StreamRequestHandler):
                 w.broadcast({"t": "chat", "id": c.id, "name": c.name, "text": text, "time": int(time.time())})
         elif t == "meal":
             self.meal(c, msg)
+        elif t == "pvp":
+            self.pvp_set(c, msg.get("on") is True)
+        elif t == "pvp_hit":
+            self.pvp_hit(c, msg)
+        elif t == "pvp_down":
+            self.pvp_down(c)
         elif t == "world_request":
             w.world_request(c, msg)
         elif t == "world_answer":
@@ -1705,6 +1720,80 @@ class Handler(socketserver.StreamRequestHandler):
             c.send({"t": "pong", "ts": msg.get("ts")})
         else:
             c.send({"t": "error", "reason": "Unbekannter Typ"})
+
+    # --- T477: PvP ---
+    def pvp_set(self, c, on):
+        w = c.world
+        with w.lock:
+            if c.pvp == on:
+                return
+            c.pvp = on
+            w.broadcast({"t": "pvp_state", "players": w.roster()})
+            w.vote_log("PVP %s %s" % (c.name, "an" if on else "aus"))
+
+    def pvp_down(self, c):
+        """Der Client meldet: durch einen Spieler bewusstlos. Schuetzt nur den Melder selbst (2 s + 3 s), einmal je Sturz."""
+        now = time.monotonic()
+        with c.world.lock:
+            if c.pvp and now >= c.pvp_down_until + PVP_SAFE_S:   # nicht an der 1-s-Schonzeit messen: der Sturz folgt direkt auf einen Treffer
+                c.pvp_down_until = now + PVP_DOWN_S
+                c.pvp_safe_until = now + PVP_DOWN_S + PVP_SAFE_S
+
+    def pvp_hit(self, c, msg):
+        w = c.world
+        kind, to = msg.get("kind"), msg.get("to")
+        if kind not in PVP_GAP or type(to) is not int:
+            c.send({"t": "error", "reason": "pvp_hit: Werte ungueltig"})
+            return
+        with w.lock:
+            o = w.clients.get(to)
+            why = self.pvp_refusal(c, o, kind, msg)
+            if why:
+                c.send({"t": "pvp_no", "to": to, "reason": why})
+                return
+            now = time.monotonic()
+            c.pvp_next = now + PVP_GAP[kind]
+            o.pvp_safe_until = now + PVP_HURT_S
+            o.send({"t": "pvp_dmg", "by_id": c.id, "by": c.name})
+            c.send({"t": "pvp_ok", "to": to})
+
+    def pvp_refusal(self, c, o, kind, msg):
+        """"" = der Treffer zaehlt. Unter der Welt-Sperre."""
+        now = time.monotonic()
+        if o is None or o is c:
+            return "Spieler gibt es nicht"
+        if not (c.pvp and o.pvp):
+            return "PvP ist nicht bei beiden an"
+        if c.pos is None or o.pos is None or o.seg != c.seg:
+            return "nicht im selben Gebiet"
+        if now < c.pvp_down_until:
+            return "bewusstlos"
+        if now < c.pvp_next:
+            return "zu schnell"
+        if now < o.pvp_safe_until:
+            return "geschuetzt"
+        a, b = c.pos, o.pos
+        d = math.hypot(a["x"] - b["x"], a["z"] - b["z"])
+        fx, fz = a["x"], a["z"]   # von hier aus muss die Sicht frei sein
+        if kind == "axe":
+            if d > creature_sim.REACH_HIT or abs(a["y"] - b["y"]) > PVP_AXE_DY:
+                return "zu weit weg"
+        elif kind == "arrow":
+            if d > creature_sim.ARROW_MAX_R:
+                return "zu weit weg"
+        else:
+            fx, fz = msg.get("x"), msg.get("z")
+            if not all(type(v) in (int, float) and math.isfinite(v) for v in (fx, fz)):
+                return "Einschlag ungueltig"
+            if math.hypot(fx - a["x"], fz - a["z"]) > creature_sim.ARROW_MAX_R or math.hypot(fx - b["x"], fz - b["z"]) > creature_sim.EXPL_R + creature_sim.EXPL_SLACK:
+                return "ausserhalb der Explosion"
+        sg = c.world.seg(c.seg)
+        sg.creature_walls()
+        if sg.walls_job is not None:
+            sg.walls_job.join(0.5)   # der Bau nimmt die Welt-Sperre nicht
+        if sg.walls is not None and sg.walls.line_blocked(fx, fz, b["x"], b["z"]):
+            return "keine freie Sicht"
+        return ""
 
     # --- T188a: Segment betreten: Stand des Segments an den Client ---
     def seg_enter(self, c, msg):
