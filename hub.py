@@ -1149,6 +1149,18 @@ class HubWorld:
     def seg_of(self, c):
         return self.seg(c.seg)
 
+    def lights(self):
+        """T323: alle Leuchttuerme der Welt als [seg_i, seg_j, x, y, z] - ueber alle Segmente, ohne eines anzulegen."""
+        st = self.state or {}
+        src = {HOME: (st.get("builder") or {}).get("pieces", [])}
+        for key, d in (st.get("hub_segments") or {}).items():
+            src[key] = ((d or {}).get("builder") or {}).get("pieces", [])
+        out = []
+        for key in sorted(src):
+            i, j = seg_ij(key)
+            out += [[i, j] + [float(v) for v in p["pos"]] for p in src[key] if p.get("id") == "lighthouse"]
+        return out
+
     def move_client(self, c, key):
         """Client wechselt in Segment `key`. True, wenn es ein Wechsel war (dann sehen ihn die anderen neu: players mit event seg)."""
         if c.seg == key:
@@ -1581,8 +1593,8 @@ class Handler(socketserver.StreamRequestHandler):
             w.clients[c.id] = c
             sg = w.seg(c.seg)   # T188a: Module, Kreaturen, Ponys und Beute des Segments, in dem der Client steht
             c.send(dict(sg.state_msg("welcome"), id=c.id, name=name, by=by, color=c.color, seed=w.state["seed"], gen=w.state["gen"],
-                        time=w.game_time(), hps=HOURS_PER_SECOND, players=others, hub=HUB_VERSION, pvp=True,
-                        marks=[{"id": o.id, "list": o.marks} for o in w.clients.values() if o is not c and o.marks]))   # T477 + T367
+                        time=w.game_time(), hps=HOURS_PER_SECOND, players=others, hub=HUB_VERSION, pvp=True, lights=w.lights(),
+                        marks=[{"id": o.id, "list": o.marks} for o in w.clients.values() if o is not c and o.marks]))   # T133/T134: creatures/ponies None = Client schickt init; T477 + T367 + T323
             w.broadcast({"t": "players", "event": "join", "player": c.info(), "players": w.roster()}, skip=c)
             sys.stderr.write("%s %s: %s (id %d) beigetreten\n" % (time.strftime("%H:%M:%S"), w.name, name, c.id))
             sys.stderr.flush()
@@ -2210,6 +2222,7 @@ class Handler(socketserver.StreamRequestHandler):
             # der Client inzwischen woanders steht (Journal nach dem Archipelwechsel, Antwort unterwegs beim Gruppenwechsel). Ohne seg (aeltere
             # Clients): das Segment des Spielers wie bisher.
             key = seg_key(msg.get("seg"), c.seg)
+            before = w.lights()
             res = w.apply_op(c.by, c.id, msg, key=key)
             if not res["ok"]:
                 c.send({"t": "module", "ok": False, "op": msg.get("op"), "rid": msg.get("rid"), "uid": msg.get("uid"), "seg": seg_ij(key), "reason": res["reason"]})
@@ -2224,6 +2237,9 @@ class Handler(socketserver.StreamRequestHandler):
                     sg.incense[int(pc["uid"])] = (float(pc["pos"][0]), float(pc["pos"][2]), time.monotonic())
             w.pending.append({"by": c.by, "by_id": c.id, "msg": dict(msg), "uid": res.get("uid"), "seg": key})
             w.schedule_save()
+            after = w.lights()
+            if after != before:   # T323: ein Leuchtturm kam dazu, ging oder wurde verschoben - alle erfahren es, in jedem Segment
+                w.broadcast({"t": "lights", "list": after})
 
 
 class Hub(socketserver.ThreadingTCPServer):
