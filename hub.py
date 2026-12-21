@@ -40,6 +40,8 @@ PVP_HURT_S = 1.0                                   # Schonzeit des Getroffenen (
 PVP_DOWN_S, PVP_SAFE_S = 2.0, 3.0                  # bewusstlos, danach unverwundbar
 PROTOCOL = 1
 MAX_CHAT = 200
+MAIL_MAX = 60       # T485: Zeichen je Brief (Briefmoewe)
+MAIL_EVERY_S = 60.0 # T485: hoechstens ein Brief je Spieler in dieser Zeit
 MAX_LINE = 64 * 1024
 # T232: Haertung (der Hub haengt oeffentlich am Funnel)
 MAX_CONN = int(os.environ.get("PW_MAX_CONN", "64"))        # gleichzeitige Verbindungen; darueber sofort "Server voll", ohne Thread
@@ -599,6 +601,7 @@ class HubWorld:
         self.lock = threading.RLock()
         self.clients = {}        # id -> Client
         self.next_id = 1
+        self.mail_t = {}         # T485: Erbauer-Kennung -> Zeit des letzten zugestellten Briefs
         self.state = None        # Spielstand-Dict, None = noch keine Welt
         self.clock_ref = time.monotonic()
         self.save_timer = None
@@ -1628,6 +1631,31 @@ class Handler(socketserver.StreamRequestHandler):
     MEAL_R = 6.0          # so weit reicht die geteilte Mahlzeit (m)
     MEAL_EVERY_S = 5.0    # je Spieler hoechstens eine Mahlzeit in dieser Zeit
 
+    def mail(self, c, msg):
+        """Brief an einen Mitspieler: `to` (Antwort), sonst der naechste nach Spieler-ID (im Kreis). Antwort an den Absender: mail_sent oder mail_no.
+        Die Sperre haengt an der Erbauer-Kennung (Neuverbinden hebt sie nicht auf); ein nicht zugestellter Brief verbraucht sie nicht."""
+        text = "".join(ch for ch in str(msg.get("text", "")) if ch.isprintable()).strip()
+        if not text:
+            return
+        if len(text) > MAIL_MAX:
+            c.send({"t": "mail_no", "reason": "long"})
+            return
+        w = c.world
+        now = time.monotonic()
+        with w.lock:
+            others = sorted((o for o in w.clients.values() if o is not c), key=lambda o: o.id)
+            if not others:
+                c.send({"t": "mail_no", "reason": "alone"})
+                return
+            last = w.mail_t.get(c.by, -1e9)
+            if now - last < MAIL_EVERY_S:
+                c.send({"t": "mail_no", "reason": "wait", "secs": int(MAIL_EVERY_S - (now - last)) + 1})
+                return
+            to = next((o for o in others if o.id == msg.get("to")), None) or next((o for o in others if o.id > c.id), others[0])
+            w.mail_t[c.by] = now
+            to.send({"t": "mail", "from": c.id, "name": c.name, "text": text})
+            c.send({"t": "mail_sent", "to": to.id, "name": to.name})
+
     def meal(self, c, msg):
         """Wer Brot isst, macht alle im selben Segment im Umkreis von MEAL_R mit satt. Die Entfernung entscheidet der Hub aus seinen Positionen."""
         if msg.get("food") != "bread" or c.pos is None:
@@ -1692,6 +1720,8 @@ class Handler(socketserver.StreamRequestHandler):
                 return
             with w.lock:
                 w.broadcast({"t": "chat", "id": c.id, "name": c.name, "text": text, "time": int(time.time())})
+        elif t == "mail":   # T485: Briefmoewe - nur an EINEN Empfaenger, nichts speichern
+            self.mail(c, msg)
         elif t == "marks":   # T367: nur weiterreichen, nichts speichern
             with w.lock:
                 c.marks = clean_marks(msg.get("list"))
