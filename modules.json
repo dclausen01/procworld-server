@@ -3980,6 +3980,32 @@
 			"vehicle": false,
 			"walk": false
 		},
+		"weathervane": {
+			"boxes": [
+				{
+					"c": [
+						0.0,
+						0.449999988079071,
+						0.0
+					],
+					"s": [
+						0.0700000002980232,
+						0.899999976158142,
+						0.0700000002980232
+					]
+				}
+			],
+			"elevated": false,
+			"height": 0.899999976158142,
+			"leaf": false,
+			"needs": "",
+			"place": "free",
+			"produces": false,
+			"replaces": [],
+			"shape": "box",
+			"vehicle": false,
+			"walk": false
+		},
 		"well": {
 			"boxes": [
 				{
