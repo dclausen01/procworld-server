@@ -40,7 +40,9 @@ PVP_HURT_S = 1.0                                   # Schonzeit des Getroffenen (
 PVP_DOWN_S, PVP_SAFE_S = 2.0, 3.0                  # bewusstlos, danach unverwundbar
 PROTOCOL = 1
 MAX_CHAT = 200
-MAIL_MAX = 60       # T485: Zeichen je Brief (Briefmoewe)
+MAIL_MAX = 250      # T500: Zeichen je Brief (Briefmoewe)
+MAIL_BOX_MAX = 20   # T500: so viele offene Briefe haelt der Hub je Empfaenger vor
+MAIL_JOIN_N = 5     # T500: so viele davon bekommt er je Beitritt
 MAIL_EVERY_S = 60.0 # T485: hoechstens ein Brief je Spieler in dieser Zeit
 MAX_LINE = 64 * 1024
 # T232: Haertung (der Hub haengt oeffentlich am Funnel)
@@ -214,6 +216,17 @@ def clean_marks(raw):
             continue
         name = "".join(ch for ch in e[5] if ch.isprintable()).strip()[:MARK_NAME_MAX]
         out.append([int(e[0]), int(e[1]), float(e[2]), float(e[3]), max(0, min(3, int(e[4]))), name])
+    return out
+
+
+def clean_letters(raw):
+    """T500: Briefe aus dem Spielstand; Unlesbares faellt weg."""
+    out = {}
+    for by, lst in (raw.items() if isinstance(raw, dict) else ()):
+        good = [{k: str(m[k]) for k in ("id", "by", "name", "text")} for m in (lst if isinstance(lst, list) else [])
+                if isinstance(m, dict) and all(isinstance(m.get(k), str) for k in ("id", "by", "name", "text"))]
+        if good:
+            out[by] = good
     return out
 
 
@@ -601,7 +614,8 @@ class HubWorld:
         self.lock = threading.RLock()
         self.clients = {}        # id -> Client
         self.next_id = 1
-        self.mail_t = {}         # T485: Erbauer-Kennung -> Zeit des letzten zugestellten Briefs
+        self.mail_t = {}         # T485: Erbauer-Kennung -> Zeit des letzten angenommenen Briefs
+        self.letters = None      # T500: Erbauer-Kennung -> offene Briefe [{id, by, name, text}]; bleiben, bis der Client den Empfang bestaetigt
         self.state = None        # Spielstand-Dict, None = noch keine Welt
         self.clock_ref = time.monotonic()
         self.save_timer = None
@@ -661,6 +675,8 @@ class HubWorld:
             return False
         self.state = state
         self.file_hash = h
+        if self.letters is None:   # T500: nur beim ersten Lesen; spaeter gilt der Speicher (ein fremder Schreibzugriff verliert keinen Brief)
+            self.letters = clean_letters(state.get("mail"))
         self.dirty = False
         for sg in self.segs.values():   # T188a: Module kommen aus dem neuen Stand, laufende Simulationen bleiben
             sg.load()
@@ -1164,6 +1180,13 @@ class HubWorld:
             out += [[i, j] + [float(v) for v in p["pos"]] for p in src[key] if p.get("id") == "lighthouse"]
         return out
 
+    def mailboxes(self):
+        """T500: wer einen Briefkasten stehen hat (irgendein Segment), als [{by, name}] - aus den Modulen, ohne ein Segment anzulegen."""
+        st = self.state or {}
+        lists = [(st.get("builder") or {}).get("pieces", [])] + [((d or {}).get("builder") or {}).get("pieces", []) for d in (st.get("hub_segments") or {}).values()]
+        owners = {p["by"] for ps in lists for p in ps if p.get("id") == "mailbox" and p.get("by")}
+        return [{"by": by, "name": display(by)} for by in sorted(owners, key=lambda b: (b.lower(), b))]
+
     def move_client(self, c, key):
         """Client wechselt in Segment `key`. True, wenn es ein Wechsel war (dann sehen ihn die anderen neu: players mit event seg)."""
         if c.seg == key:
@@ -1237,6 +1260,8 @@ class HubWorld:
             self.state["hour"], self.state["day"] = gt["hour"], gt["day"]
             for sg in self.segs.values():   # T188a: Herden, Kreaturen (Lebenspunkte), Beute je Segment in den Stand
                 sg.write()
+            if self.letters or "mail" in self.state:   # T500
+                self.state["mail"] = {k: list(v) for k, v in (self.letters or {}).items() if v}
             data = json.dumps(self.state, ensure_ascii=False).encode()
             if len(data) > SAVE_MAX:   # T232: nichts schreiben, die alte Datei bleibt; der Stand bleibt im Speicher
                 if not self.save_too_big:
@@ -1596,8 +1621,10 @@ class Handler(socketserver.StreamRequestHandler):
             w.clients[c.id] = c
             sg = w.seg(c.seg)   # T188a: Module, Kreaturen, Ponys und Beute des Segments, in dem der Client steht
             c.send(dict(sg.state_msg("welcome"), id=c.id, name=name, by=by, color=c.color, seed=w.state["seed"], gen=w.state["gen"],
-                        time=w.game_time(), hps=HOURS_PER_SECOND, players=others, hub=HUB_VERSION, pvp=True, lights=w.lights(),
+                        time=w.game_time(), hps=HOURS_PER_SECOND, players=others, hub=HUB_VERSION, pvp=True, lights=w.lights(), mailboxes=w.mailboxes(),
                         marks=[{"id": o.id, "list": o.marks} for o in w.clients.values() if o is not c and o.marks]))   # T133/T134: creatures/ponies None = Client schickt init; T477 + T367 + T323
+            for m in (w.letters or {}).get(by, [])[:MAIL_JOIN_N]:   # T500: Briefe aus der Abwesenheit, der Rest beim naechsten Beitritt
+                c.send(dict(m, t="mail"))
             w.broadcast({"t": "players", "event": "join", "player": c.info(), "players": w.roster()}, skip=c)
             sys.stderr.write("%s %s: %s (id %d) beigetreten\n" % (time.strftime("%H:%M:%S"), w.name, name, c.id))
             sys.stderr.flush()
@@ -1632,9 +1659,10 @@ class Handler(socketserver.StreamRequestHandler):
     MEAL_EVERY_S = 5.0    # je Spieler hoechstens eine Mahlzeit in dieser Zeit
 
     def mail(self, c, msg):
-        """Brief an einen Mitspieler: `to` (Antwort), sonst der naechste nach Spieler-ID (im Kreis). Antwort an den Absender: mail_sent oder mail_no.
-        Die Sperre haengt an der Erbauer-Kennung (Neuverbinden hebt sie nicht auf); ein nicht zugestellter Brief verbraucht sie nicht."""
-        text = "".join(ch for ch in str(msg.get("text", "")) if ch.isprintable()).strip()
+        """T500: Brief an `to` (Erbauer-Kennung aus der Liste `mailboxes`). Er liegt im Weltstand, bis der Client des Empfaengers ihn mit mail_got bestaetigt;
+        ist der Empfaenger da, geht er sofort raus. Antwort an den Absender: mail_sent oder mail_no (self, none, full, wait, long).
+        Die Sperre haengt an der Erbauer-Kennung (Neuverbinden hebt sie nicht auf); ein abgelehnter Brief verbraucht sie nicht."""
+        text = "".join(ch if ch.isprintable() else (" " if ch.isspace() else "") for ch in str(msg.get("text", ""))).strip()
         if not text:
             return
         if len(text) > MAIL_MAX:
@@ -1643,18 +1671,46 @@ class Handler(socketserver.StreamRequestHandler):
         w = c.world
         now = time.monotonic()
         with w.lock:
-            others = sorted((o for o in w.clients.values() if o is not c), key=lambda o: o.id)
-            if not others:
-                c.send({"t": "mail_no", "reason": "alone"})
+            to = msg.get("to")
+            box = next((b for b in w.mailboxes() if b["by"] == to), None)
+            if to == c.by:
+                c.send({"t": "mail_no", "reason": "self"})
+                return
+            if box is None:
+                c.send({"t": "mail_no", "reason": "none"})
                 return
             last = w.mail_t.get(c.by, -1e9)
             if now - last < MAIL_EVERY_S:
                 c.send({"t": "mail_no", "reason": "wait", "secs": int(MAIL_EVERY_S - (now - last)) + 1})
                 return
-            to = next((o for o in others if o.id == msg.get("to")), None) or next((o for o in others if o.id > c.id), others[0])
+            if w.letters is None:
+                w.letters = {}
+            pile = w.letters.setdefault(to, [])
+            if len(pile) >= MAIL_BOX_MAX:
+                c.send({"t": "mail_no", "reason": "full", "name": box["name"]})
+                return
             w.mail_t[c.by] = now
-            to.send({"t": "mail", "from": c.id, "name": c.name, "text": text})
-            c.send({"t": "mail_sent", "to": to.id, "name": to.name})
+            m = {"id": secrets.token_hex(6), "by": c.by, "name": c.name, "text": text}
+            pile.append(m)
+            w.schedule_save()
+            there = next((o for o in w.clients.values() if o.by == to), None)
+            if there is not None:
+                there.send(dict(m, t="mail"))
+            c.send({"t": "mail_sent", "to": to, "name": box["name"]})
+
+    def mail_got(self, c, msg):
+        """T500: der Client hat den Brief gezeigt - erst jetzt faellt er aus dem Weltstand. Nur eigene Briefe."""
+        w = c.world
+        with w.lock:
+            pile = (w.letters or {}).get(c.by, [])
+            rest = [m for m in pile if m["id"] != msg.get("id")]
+            if len(rest) == len(pile):
+                return
+            if rest:
+                w.letters[c.by] = rest
+            else:
+                del w.letters[c.by]
+            w.schedule_save()
 
     def meal(self, c, msg):
         """Wer Brot isst, macht alle im selben Segment im Umkreis von MEAL_R mit satt. Die Entfernung entscheidet der Hub aus seinen Positionen."""
@@ -1720,8 +1776,10 @@ class Handler(socketserver.StreamRequestHandler):
                 return
             with w.lock:
                 w.broadcast({"t": "chat", "id": c.id, "name": c.name, "text": text, "time": int(time.time())})
-        elif t == "mail":   # T485: Briefmoewe - nur an EINEN Empfaenger, nichts speichern
+        elif t == "mail":   # T485/T500: Briefmoewe - nur an EINEN Empfaenger
             self.mail(c, msg)
+        elif t == "mail_got":
+            self.mail_got(c, msg)
         elif t == "marks":   # T367: nur weiterreichen, nichts speichern
             with w.lock:
                 c.marks = clean_marks(msg.get("list"))
@@ -2253,6 +2311,7 @@ class Handler(socketserver.StreamRequestHandler):
             # Clients): das Segment des Spielers wie bisher.
             key = seg_key(msg.get("seg"), c.seg)
             before = w.lights()
+            boxes = w.mailboxes()
             res = w.apply_op(c.by, c.id, msg, key=key)
             if not res["ok"]:
                 c.send({"t": "module", "ok": False, "op": msg.get("op"), "rid": msg.get("rid"), "uid": msg.get("uid"), "seg": seg_ij(key), "reason": res["reason"]})
@@ -2270,6 +2329,9 @@ class Handler(socketserver.StreamRequestHandler):
             after = w.lights()
             if after != before:   # T323: ein Leuchtturm kam dazu, ging oder wurde verschoben - alle erfahren es, in jedem Segment
                 w.broadcast({"t": "lights", "list": after})
+            after = w.mailboxes()
+            if after != boxes:   # T500: ein Briefkasten kam dazu oder ging - alle bekommen die neue Empfaengerliste
+                w.broadcast({"t": "mailboxes", "list": after})
 
 
 class Hub(socketserver.ThreadingTCPServer):
