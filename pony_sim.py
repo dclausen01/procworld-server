@@ -6,6 +6,9 @@ import math
 import random
 
 HOME_R = 20.0
+STRAY_R = 6.0          # T509: so weit ausserhalb des Heimatkreises gilt ein Pony als abgestellt
+RESUME_WAIT_S = 3.0
+DISMOUNT_SLACK = 5.0   # T509: so weit darf der gemeldete Abstellort von der letzten Stellung abweichen
 ACTIVE_R = 60.0
 TRUST_START = 0.30
 TRUST_CAP_UNFED = 0.65      # ohne Fuettern hoechstens 0,65: Naehe schafft Vertrauen, die Bindung kommt vom Futter
@@ -46,10 +49,25 @@ class Pony:
         self.fd_t = float(d.get("fd_t", 0.0))
         self.shy = 0.0
         self.rider = 0            # Spieler-id; wird nicht gespeichert
+        self.wait = 0.0           # T509: so lange darf der Reiter noch ohne Stellung sein
         self.state = "graze"      # graze | wander | flee | calm | ridden
         self.t = 2.0
         self.sprint_cd = 0.0
         self.rng = random.Random(seed * 7919 + i)
+        if _dist(self.x, self.z, self.hx, self.hz) > HOME_R + STRAY_R:
+            self.settle()   # T509: Staende davor: weit weg abgestellt
+
+    def settle(self, grid=None):
+        """T509: Der Abstellort wird Heimat. Ohne Raster vom Client (Abriss, aelterer Client) kennt der Hub das Gelaende dort nicht: es bleibt stehen."""
+        ok = isinstance(grid, str) and len(grid) == GRID_N * GRID_N and set(grid) <= {"0", "1"}
+        self.hx, self.hz = self.x, self.z
+        self.grid = grid if ok else "0" * (GRID_N * GRID_N)
+
+    def leave(self, grid=None):
+        """T509: Reiter weg. Nah der Heimat bleibt es bei ihr."""
+        self.rider, self.state, self.wait = 0, "calm", 0.0
+        if _dist(self.x, self.z, self.hx, self.hz) > (0.5 if grid is not None else HOME_R):
+            self.settle(grid)
 
     def entry(self):
         return [self.i, round(self.x, 2), round(self.z, 2), round(self.yaw, 3), self.state, round(self.trust, 3), self.feeds, self.rider, int(self.tame), int(self.rideable)]
@@ -72,8 +90,9 @@ class Pony:
         nx, nz = self.x + math.cos(ang) * dist, self.z + math.sin(ang) * dist
         ox, oz = nx - self.hx, nz - self.hz
         r = math.hypot(ox, oz)
-        if r > HOME_R:
-            nx, nz = self.hx + ox / r * HOME_R, self.hz + oz / r * HOME_R
+        reach = max(HOME_R, _dist(self.x, self.z, self.hx, self.hz))   # T509: nur bremsen, nicht an den Heimatkreis springen
+        if r > reach:
+            nx, nz = self.hx + ox / r * reach, self.hz + oz / r * reach
         if not self.walkable(nx, nz):
             return False
         self.x, self.z, self.yaw = nx, nz, ang
@@ -132,8 +151,8 @@ class PonySim:
     def release_rider(self, pid):
         p = self.rider_of(pid)
         if p is not None:
-            p.rider = 0
-            p.state = "calm"
+            p.leave()
+            self.changed = True
             return p
         return None
 
@@ -146,9 +165,11 @@ class PonySim:
                 self.changed = True
             if p.rider:
                 r = by_id.get(p.rider)
+                if r is None and p.wait > 0.0:
+                    p.wait -= dt   # T509: gerade wieder verbunden, noch keine Stellung gemeldet
+                    continue
                 if r is None:
-                    p.rider = 0
-                    p.state = "calm"
+                    p.leave()
                 else:
                     p.x, p.z = r["x"], r["z"]
                     p.state = "ridden"
@@ -228,7 +249,8 @@ class PonySim:
         self.changed = True
         return {"ok": True, "feeds": p.feeds, "trust": round(p.trust, 3), "rideable": p.rideable}
 
-    def mount(self, i, pid, px, pz):
+    def mount(self, i, pid, px, pz, resume=False):
+        """resume (T509): nach einem Verbindungsabriss weiterreiten - Abstand und Futterzaehler sind dann kein Grund, frei und reitbar muss es sein."""
         p = self._get(i)
         if isinstance(p, str):
             return {"ok": False, "reason": p}
@@ -236,21 +258,25 @@ class PonySim:
             return {"ok": False, "reason": "Du sitzt schon auf einem Pony"}
         if p.rider:
             return {"ok": False, "reason": "Pony ist schon besetzt"}
-        if px is None or _dist(px, pz, p.x, p.z) > MOUNT_REACH:
+        if not resume and (px is None or _dist(px, pz, p.x, p.z) > MOUNT_REACH):
             return {"ok": False, "reason": "Pony ist zu weit weg"}
         if not p.rideable:
             return {"ok": False, "reason": "Das Pony traut dir noch nicht genug (%d/%d gefuettert)" % (p.feeds, FEED_MAX)}
-        if p.feeds < MOUNT_MIN_FEEDS:
+        if p.feeds < MOUNT_MIN_FEEDS and not resume:
             return {"ok": False, "reason": "Das Pony braucht erst einen Flachs"}
-        p.rider, p.state = pid, "ridden"
+        p.rider, p.state, p.wait = pid, "ridden", RESUME_WAIT_S if resume else 0.0
         return {"ok": True, "rider": pid}
 
-    def dismount(self, pid):
+    def dismount(self, pid, x=None, z=None, grid=None):
         p = self.rider_of(pid)
         if p is None:
             return {"ok": False, "reason": "Du sitzt auf keinem Pony"}
-        p.rider = 0
-        p.state = "calm"
+        num = all(isinstance(v, (int, float)) and not isinstance(v, bool) and v == v for v in (x, z))
+        if num and _dist(x, z, p.x, p.z) <= DISMOUNT_SLACK:
+            p.x, p.z = float(x), float(z)   # T509: der Client weiss es genauer (pos kommt 10-mal je s)
+        else:
+            grid = None   # das Raster gehoert zu einer anderen Stelle
+        p.leave(grid)
         self.changed = True
         return {"ok": True, "i": p.i}
 
