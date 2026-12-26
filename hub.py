@@ -2285,13 +2285,13 @@ class Handler(socketserver.StreamRequestHandler):
                     return
                 sg.send_near(sg.ponies.list[i].x, sg.ponies.list[i].z, {"t": "pfeed", "ok": True, "i": i, "feeds": res["feeds"], "trust": res["trust"], "rideable": res.get("rideable", False), "by_id": c.id})
             elif t == "pmount":
-                res = sg.ponies.mount(i, c.id, px, pz)
+                res = sg.ponies.mount(i, c.id, px, pz, resume=msg.get("resume") is True)
                 if not res["ok"]:
                     c.send({"t": "pmount", "ok": False, "i": i, "reason": res["reason"]})
                     return
                 sg.broadcast({"t": "pride", "i": i, "rider": c.id})
             elif t == "pdismount":
-                res = sg.ponies.dismount(c.id)
+                res = sg.ponies.dismount(c.id, msg.get("x"), msg.get("z"), msg.get("grid"))
                 if not res["ok"]:
                     c.send({"t": "pdismount", "ok": False, "reason": res["reason"]})
                     return
