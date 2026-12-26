@@ -53,6 +53,8 @@ BRAKE_N = 3                                                # Passwort-Bremse: so
 BRAKE_WINDOW_S = float(os.environ.get("PW_BRAKE_WINDOW_S", "10"))   # ... in so vielen Sekunden ...
 BRAKE_LOCK_S = float(os.environ.get("PW_BRAKE_LOCK_S", "60"))       # ... sperren die IP so lange
 SAVE_MAX = int(os.environ.get("PW_SAVE_MAX", str(8 * 1024 * 1024)))  # save.json hoechstens so gross (Bytes); Pruefstand setzt weniger
+SMOKE_S = 120.0      # T552: laengste Dauer eines Rauchzeichens (s) ...
+SMOKE_GAP_S = 1.0    # ... und Mindestabstand zweier je Client
 RATE_PER_S = 20      # T123: Nachrichten je Client und Sekunde (Dauer) ...
 RATE_BURST = 50      # ... und kurze Spitze
 ABUSE_PER_S = 60      # T443: getrennt wird erst, wenn der Schnitt ueber ABUSE_WINDOW_S diese Zahl je Sekunde uebersteigt (anhaltender Missbrauch)
@@ -1390,6 +1392,7 @@ class Client:
         self.pvp_safe_until = 0.0    # T477: nimmt keinen Schaden
         self.pvp_next = 0.0          # T477: fruehester naechster eigener Treffer
         self.marks = []              # T367: geteilte Kartenmarkierungen (nur solange verbunden)
+        self.smoke_t = -1e9   # T552
         self.seg = HOME              # T188a: Segment, in dem der Spieler gerade ist
         self.pos_sent = True
         self.pos_t = 0.0             # T134: Zeit der letzten Position (Tempo)
@@ -1784,6 +1787,15 @@ class Handler(socketserver.StreamRequestHandler):
             with w.lock:
                 c.marks = clean_marks(msg.get("list"))
                 w.broadcast({"t": "marks", "id": c.id, "list": c.marks}, skip=c)
+        elif t == "smoke":   # T552: Rauchzeichen - nur weiterreichen, nichts speichern (wer spaeter kommt, sieht es nicht)
+            out = {"t": "smoke", "id": c.id, "name": c.name, "seg": seg_ij(seg_key(msg.get("seg"), c.seg)),
+                   "x": num(msg.get("x"), -1e5, 1e5), "y": num(msg.get("y"), -1e4, 1e4), "z": num(msg.get("z"), -1e5, 1e5),
+                   "s": num(msg.get("s"), 0.0, SMOKE_S)}
+            with w.lock:
+                if time.monotonic() - c.smoke_t < SMOKE_GAP_S:
+                    return
+                c.smoke_t = time.monotonic()
+                w.broadcast(out, skip=c)
         elif t == "meal":
             self.meal(c, msg)
         elif t == "pvp":
