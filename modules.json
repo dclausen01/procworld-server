@@ -1057,7 +1057,8 @@
 			"replaces": [
 				"wall",
 				"stonewall",
-				"timberwall"
+				"timberwall",
+				"peatwall"
 			],
 			"shape": "box",
 			"vehicle": false,
@@ -2658,6 +2659,32 @@
 			"leaf": false,
 			"needs": "",
 			"place": "free",
+			"produces": false,
+			"replaces": [],
+			"shape": "box",
+			"vehicle": false,
+			"walk": false
+		},
+		"peatwall": {
+			"boxes": [
+				{
+					"c": [
+						0.0,
+						1.5,
+						0.0
+					],
+					"s": [
+						4.0,
+						3.0,
+						0.25
+					]
+				}
+			],
+			"elevated": false,
+			"height": 3.0,
+			"leaf": false,
+			"needs": "",
+			"place": "wall",
 			"produces": false,
 			"replaces": [],
 			"shape": "box",
@@ -4313,7 +4340,8 @@
 				"wall",
 				"stonewall",
 				"timberwall",
-				"towerwall"
+				"towerwall",
+				"peatwall"
 			],
 			"shape": "box",
 			"vehicle": false,
